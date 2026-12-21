@@ -1422,6 +1422,7 @@ enum Msg {
     /// Where new items of the library being listed go (its file, the folder): known once the library is read, which the places do not
     /// do for a sidebar that shows no libraries.
     LibrarySave(PathBuf, PathBuf),
+    MediaLayout(MediaKind),
     Done(Result<usize, String>),
 }
 
@@ -1956,8 +1957,8 @@ pub struct FolderView {
     /// Folder sizes for the Size column: clicked ("Boyutu hesapla") or all visible ones
     /// (Settings → "Calculate folder sizes").
     folder_sizes: std::collections::HashMap<PathBuf, DirSize>,
-    /// Settings → Layout → "Adaptive": decide details/grid once this folder's listing is in.
-    adaptive_pending: bool,
+    /// Defaults that depend on the listing are cancelled by a manual choice (#3689).
+    pending_layout: PendingLayout,
     pending_layout_properties: Option<(Option<String>, Option<String>)>,
     /// The view's first folder has been given its layout (with "sync layout" on, only that first one takes the shared layout).
     layout_seeded: bool,
@@ -2389,7 +2390,7 @@ impl FolderView {
             column_spec: None,
             column_reads: ColumnReads::default(),
             folder_sizes: Default::default(),
-            adaptive_pending: false,
+            pending_layout: PendingLayout::default(),
             pending_layout_properties: None,
             layout_seeded: false,
             layout_dir: None,
@@ -4187,6 +4188,7 @@ impl FolderView {
         let spec = (self.filter.clone(), self.sort, self.group, self.sort_then);
         // a folder another launch handed over is being read already, since its line arrived (launch_prefetch)
         let ahead = if soft { None } else { crate::launch_prefetch::take(&path) };
+        let classify = !soft && self.pending_layout.media;
         std::thread::Builder::new()
             .name("rf-list".into())
             .spawn(move || {
@@ -4247,6 +4249,11 @@ impl FolderView {
                     }
                     r => r,
                 };
+                if classify && r.is_ok() && !cancel.load(Ordering::Relaxed) {
+                    if let Some(kind) = media_kind(&path, &all) {
+                        let _ = tx.unbounded_send(Msg::MediaLayout(kind));
+                    }
+                }
                 // (a sort by tag or path is made from ranks the view makes after the listing: a by-name view
                 // made here would be thrown away)
                 if r.is_ok() && !cancel.load(Ordering::Relaxed) && !spec.1.key.needs_ranks() {
@@ -4315,6 +4322,15 @@ impl FolderView {
                 Msg::ShellTrail(t) => self.shell_trail = t,
                 Msg::Stage(s) => self.search_stage = Some(s),
                 Msg::LibrarySave(file, dir) => self.library_save = Some((file, dir)),
+                Msg::MediaLayout(kind) => {
+                    if let Some(layout) = self.pending_layout.media_override(kind, cx.global::<crate::settings::Settings>()) {
+                        if let Some(view) = layout.view {
+                            self.set_layout_view(default_view_index(view));
+                        }
+                        self.row_size = layout.row_size.unwrap_or(self.row_size).min(ROW_SIZES.len() as u8 - 1);
+                        self.grid_size = layout.grid_size.unwrap_or(self.grid_size).min(GRID_SIZES.len() as u8 - 1);
+                    }
+                }
                 Msg::Done(r) => {
                     done = true;
                     self.loading = false;
@@ -4542,7 +4558,7 @@ impl FolderView {
                         p.extend(b)
                     }
                 }
-                Msg::Hits(..) | Msg::Shell(..) | Msg::ShellKept(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::Stage(_) | Msg::LibrarySave(..) => {}
+                Msg::Hits(..) | Msg::Shell(..) | Msg::ShellKept(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::Stage(_) | Msg::LibrarySave(..) | Msg::MediaLayout(_) => {}
                 Msg::Done(Err(e)) if e.contains("bulunamadı") => {
                     // The folder we are showing was deleted/renamed away: step up.
                     self.soft_pending = None;
@@ -5072,7 +5088,7 @@ impl FolderView {
 
     /// Per-folder memory: the user changed the view, sort or grouping of this folder.
     fn remember_layout(&mut self, cx: &mut Context<Self>) {
-        self.adaptive_pending = false;
+        self.pending_layout = PendingLayout::default();
         self.pending_layout_properties = None;
         // "the same layout in all folders": one layout, kept for every new tab and the next start (Threads report: the size went back
         // to the second step after a restart; nothing was saved at all)
@@ -5121,11 +5137,12 @@ impl FolderView {
         self.layout_dir = here;
         if was_columns && walking {
             self.view_mode = ViewMode::Columns;
-            self.adaptive_pending = false;
+            self.pending_layout = PendingLayout::default();
         }
     }
 
     fn apply_folder_layout_inner(&mut self, cx: &mut Context<Self>) {
+        self.pending_layout = PendingLayout::default();
         self.pending_layout_properties = None;
         // the folder's own Details columns, when it keeps its own layout (issues 755, 1084)
         self.own_cols = (!cx.global::<crate::settings::Settings>().sync_layout)
@@ -5142,7 +5159,7 @@ impl FolderView {
             // the tab keeps its own from folder to folder; a new tab (and every tab at a start) begins with the shared one
             if first {
                 match crate::layouts::get(std::path::Path::new(SHARED_LAYOUT), cx) {
-                    Some(l) => self.apply_layout_values(l, false, cx),
+                    Some(l) => self.apply_layout_values(l, PendingLayout::default(), cx),
                     // nothing shared yet: the default sizes of Settings, as without sharing (issue 878)
                     None => {
                         self.row_size = s.default_row_size.min(ROW_SIZES.len() as u8 - 1);
@@ -5157,19 +5174,19 @@ impl FolderView {
         // search results: as the last search was sorted and laid out (else as the folder searched in, the tab's)
         if matches!(self.location(), Location::Search { .. }) {
             if let Some(l) = crate::layouts::get(std::path::Path::new(SEARCH_LAYOUT), cx) {
-                self.apply_layout_values(l, false, cx);
+                self.apply_layout_values(l, PendingLayout::default(), cx);
             }
             return;
         }
         if let Location::Tag(id) = self.location() {
             if let Some(l) = crate::layouts::get(&tag_layout_key(*id), cx) {
-                self.apply_layout_values(l, false, cx);
+                self.apply_layout_values(l, PendingLayout::default(), cx);
             }
             return;
         }
         let Some(p) = own_layout_key(self.location()) else { return };
-        let (l, adaptive) = folder_layout_for(&p, &s, cx);
-        self.apply_layout_values(l, adaptive, cx);
+        let (l, pending) = folder_layout_for(&p, &s, cx);
+        self.apply_layout_values(l, pending, cx);
     }
 
     /// The order a side column of the Columns view is listed in: the one its folder gets when it is opened (its own remembered
@@ -5183,19 +5200,23 @@ impl FolderView {
         SortSpec { key: l.sort, dir: if l.desc { SortDir::Desc } else { SortDir::Asc }, dirs_first: l.dirs_first, files_first: l.files_first }
     }
 
-    fn apply_layout_values(&mut self, l: crate::layouts::FolderLayout, adaptive: bool, cx: &mut Context<Self>) {
-        self.pending_layout_properties = Some((l.sort_property, l.group_property));
-        self.view_mode = match l.view {
+    fn set_layout_view(&mut self, view: u8) {
+        self.view_mode = match view {
             1 | 3 | 4 | 5 => ViewMode::Grid,
             2 => ViewMode::Columns,
             _ => ViewMode::Details,
         };
-        self.grid_style = match l.view {
+        self.grid_style = match view {
             3 => GridStyle::Cards,
             4 => GridStyle::List,
             5 => GridStyle::Photos,
             _ => GridStyle::Tiles,
         };
+    }
+
+    fn apply_layout_values(&mut self, l: crate::layouts::FolderLayout, pending: PendingLayout, cx: &mut Context<Self>) {
+        self.pending_layout_properties = Some((l.sort_property, l.group_property));
+        self.set_layout_view(l.view);
         self.sort = SortSpec { key: l.sort, dir: if l.desc { SortDir::Desc } else { SortDir::Asc }, dirs_first: l.dirs_first, files_first: l.files_first };
         // (a sort by tag or path has no further keys: its order is made from ranks)
         self.sort_then = if l.sort.needs_ranks() { SortThen::NONE } else { l.then };
@@ -5209,7 +5230,7 @@ impl FolderView {
         if self.group == GroupBy::Tag {
             self.refresh_tag_snap(cx);
         }
-        self.adaptive_pending = adaptive;
+        self.pending_layout = pending;
     }
 
     fn restore_layout_properties(&mut self, cx: &mut Context<Self>) {
@@ -5231,12 +5252,85 @@ enum KnownKind {
     Downloads,
 }
 
-/// Pictures and Videos (and folders inside them), or Downloads itself.
+#[derive(Default)]
+struct PendingLayout {
+    adaptive: bool,
+    media: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaKind {
+    Music,
+    Video,
+}
+
+impl PendingLayout {
+    fn media_override(&mut self, kind: MediaKind, s: &crate::settings::Settings) -> Option<crate::settings::MediaLayout> {
+        if !self.media || !s.media_layouts || s.sync_layout {
+            return None;
+        }
+        let layout = match kind {
+            MediaKind::Music => s.music_layout,
+            MediaKind::Video => s.video_layout,
+        };
+        // A size alone still lets the general adaptive view choose between details and tiles.
+        self.adaptive &= layout.view.is_none();
+        Some(layout)
+    }
+}
+
+// Only the listing worker asks Windows for the roots. A redirected library can be on a slow share.
+fn media_kind(path: &Path, entries: &[Entry]) -> Option<MediaKind> {
+    use rf_win::known::KnownFolder;
+    static ROOTS: std::sync::OnceLock<Vec<(PathBuf, MediaKind)>> = std::sync::OnceLock::new();
+    let roots = ROOTS.get_or_init(|| {
+        [(KnownFolder::Music, MediaKind::Music), (KnownFolder::Videos, MediaKind::Video)]
+            .into_iter()
+            .filter_map(|(folder, kind)| folder.path().map(|p| (PathBuf::from(p.to_string_lossy().to_lowercase()), kind)))
+            .collect()
+    });
+    classify_media(path, roots, entries)
+}
+
+fn classify_media(path: &Path, roots: &[(PathBuf, MediaKind)], entries: &[Entry]) -> Option<MediaKind> {
+    let here = PathBuf::from(path.to_string_lossy().to_lowercase());
+    if let Some((_, kind)) = roots.iter().filter(|(root, _)| here.starts_with(root)).max_by_key(|(root, _)| root.components().count()) {
+        return Some(*kind);
+    }
+    let (mut total, mut music, mut video) = (0usize, 0usize, 0usize);
+    for entry in entries.iter().filter(|e| !e.is_dir()) {
+        total += 1;
+        match icons::category(entry) {
+            icons::Category::Audio => music += 1,
+            icons::Category::Video => video += 1,
+            _ => {}
+        }
+    }
+    if music > total / 2 {
+        Some(MediaKind::Music)
+    } else if video > total / 2 {
+        Some(MediaKind::Video)
+    } else {
+        None
+    }
+}
+
+fn default_view_index(view: crate::settings::DefaultView) -> u8 {
+    use crate::settings::DefaultView;
+    match view {
+        DefaultView::Grid => 1,
+        DefaultView::Columns => 2,
+        DefaultView::List => 4,
+        DefaultView::Cards => 3,
+        DefaultView::Details | DefaultView::Adaptive => 0,
+    }
+}
+
 /// The layout a folder opens with when every folder keeps its own: the one remembered for it, the adaptive one (Pictures and
-/// Videos as a grid, Downloads newest first in date groups), else the defaults of Settings. True: adaptive, decided once listed.
-fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (crate::layouts::FolderLayout, bool) {
+/// Videos as a grid, Downloads newest first in date groups), else the defaults of Settings.
+fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (crate::layouts::FolderLayout, PendingLayout) {
     match crate::layouts::get(p, cx) {
-            Some(l) => (l, false),
+            Some(l) => (l, PendingLayout::default()),
             // Adaptive, like Explorer's folder types: Pictures and Videos as a grid, Downloads
             // newest first in date groups (the rest is decided once the folder is listed)
             None if s.default_view == crate::settings::DefaultView::Adaptive && known_kind(p).is_some() => {
@@ -5256,18 +5350,12 @@ fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (
                         group_property: None,
                         photo_group_off: false,
                     },
-                    false,
+                    PendingLayout { adaptive: false, media: s.media_layouts },
                 )
             }
             None => (
                 crate::layouts::FolderLayout {
-                    view: match s.default_view {
-                        crate::settings::DefaultView::Grid => 1,
-                        crate::settings::DefaultView::Columns => 2,
-                        crate::settings::DefaultView::List => 4,
-                        crate::settings::DefaultView::Cards => 3,
-                        _ => 0,
-                    },
+                    view: default_view_index(s.default_view),
                     sort: s.default_sort,
                     desc: s.default_sort_desc,
                     dirs_first: s.folders_first,
@@ -5280,7 +5368,7 @@ fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (
                     group_property: None,
                     photo_group_off: false,
                 },
-                s.default_view == crate::settings::DefaultView::Adaptive,
+                PendingLayout { adaptive: s.default_view == crate::settings::DefaultView::Adaptive, media: s.media_layouts },
             ),
         }
 }
@@ -5308,10 +5396,9 @@ fn known_kind(p: &std::path::Path) -> Option<KnownKind> {
 impl FolderView {
     /// Adaptive layout: a folder of mostly pictures and videos opens as a grid.
     fn apply_adaptive(&mut self) {
-        if !self.adaptive_pending {
+        if !std::mem::take(&mut self.pending_layout).adaptive {
             return;
         }
-        self.adaptive_pending = false;
         let files: Vec<&Entry> = self.entries.iter().filter(|e| !e.is_dir()).collect();
         let media = files
             .iter()
@@ -14494,6 +14581,45 @@ mod double_click_tests {
 mod known_kind_tests {
     use super::{KnownKind, known_kind};
     use rf_win::known::KnownFolder;
+
+    #[test]
+    fn media_layout_respects_saved_and_shared_views_and_inherits_by_field() {
+        use super::{MediaKind::*, PendingLayout};
+        use crate::settings::{DefaultView, Settings};
+        let mut s = Settings::default();
+        let mut pending = PendingLayout { adaptive: true, media: true };
+        assert_eq!(pending.media_override(Music, &s), None);
+        s.media_layouts = true;
+        s.music_layout.view = Some(DefaultView::List);
+        s.video_layout.grid_size = Some(3);
+        assert_eq!(PendingLayout::default().media_override(Music, &s), None);
+        s.sync_layout = true;
+        assert_eq!(pending.media_override(Music, &s), None);
+        s.sync_layout = false;
+        assert_eq!(pending.media_override(Video, &s), Some(s.video_layout));
+        assert!(pending.adaptive);
+        assert_eq!(pending.media_override(Music, &s), Some(s.music_layout));
+        assert!(!pending.adaptive);
+    }
+
+    #[test]
+    fn media_layout_uses_known_roots_then_a_strict_majority_of_files() {
+        use super::{MediaKind::*, classify_media};
+        use rf_core::{Entry, EntryKind};
+        use std::path::Path;
+        let roots = [(r"D:\music".into(), Music), (r"D:\music\clips".into(), Video)];
+        let file = |name| Entry::new(name, EntryKind::File, 0, 0, 0, 0);
+        let dir = Entry::new("album.mp4", EntryKind::Dir, 0, 0, 0, 0);
+        let classify = |path: &str, items: &[Entry]| classify_media(Path::new(path), &roots, items);
+        assert_eq!(classify(r"D:\Music", &[]), Some(Music));
+        assert_eq!(classify(r"d:\Music\Album", &[file("a.mp4")]), Some(Music));
+        assert_eq!(classify(r"D:\music\Clips\live", &[file("a.flac")]), Some(Video));
+        assert_eq!(classify(r"D:\Music old", &[]), None);
+        assert_eq!(classify(r"D:\other", &[dir, file("a.MP3")]), Some(Music));
+        assert_eq!(classify(r"D:\other", &[file("a.mp4"), file("b.mkv"), file("c.txt")]), Some(Video));
+        assert_eq!(classify(r"D:\other", &[file("a.mp3"), file("b.mp4")]), None);
+        assert_eq!(classify(r"D:\other", &[file("a.mp4"), file("b.jpg")]), None);
+    }
 
     #[test]
     fn pictures_and_downloads_are_recognised() {

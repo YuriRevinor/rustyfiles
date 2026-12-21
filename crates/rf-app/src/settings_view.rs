@@ -4739,6 +4739,20 @@ fn sort_font_names(names: Vec<String>) -> Vec<String> {
     out
 }
 
+fn layout_choices() -> Vec<(DefaultView, String)> {
+    vec![
+        (DefaultView::Details, t!("Ayrıntılar").into()),
+        (DefaultView::Grid, t!("Izgara").into()),
+        (DefaultView::Columns, t!("Sütunlar").into()),
+        (DefaultView::List, t!("Liste").into()),
+        (DefaultView::Cards, t!("Kartlar").into()),
+    ]
+}
+
+fn with_general<T>(choices: Vec<(T, String)>) -> Vec<(Option<T>, String)> {
+    std::iter::once((None, t!("Genel").into())).chain(choices.into_iter().map(|(v, label)| (Some(v), label))).collect()
+}
+
 fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     use rf_core::SortKey;
     let mut v = vec![
@@ -4770,25 +4784,28 @@ fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("Açıkken iki parmakla sıkıştırmak veya açmak öğe boyutunu değiştirir (Ctrl+tekerlek gibi). Kapalıyken hareket yoksayılır.")),
             sw("pinch-zoom", p, s.pinch_zoom, |s, v| s.pinch_zoom = v),
         ),
+    ];
+    if !s.sync_layout {
+        v.push(card(
+            p,
+            L::Folder,
+            &format!("{} · {} / {}", t!("Varsayılan düzen"), t!("Müzik"), t!("Videolar")),
+            None,
+            sw("media-layouts", p, s.media_layouts, |s, on| s.media_layouts = on),
+        ));
+        if s.media_layouts {
+            v.push(section(p, t!("Genel")));
+        }
+    }
+    let mut views = layout_choices();
+    views.push((DefaultView::Adaptive, t!("Uyarlanabilir").into()));
+    v.extend([
         card(
             p,
             L::LayoutGrid,
             t!("Varsayılan düzen"),
             Some(t!("Uyarlanabilir: çoğunlukla resim/video olan klasörler ızgarada açılır.")),
-            dropdown(
-                "view",
-                p,
-                s.default_view,
-                vec![
-                    (DefaultView::Details, t!("Ayrıntılar").into()),
-                    (DefaultView::Grid, t!("Izgara").into()),
-                    (DefaultView::Columns, t!("Sütunlar").into()),
-                    (DefaultView::List, t!("Liste").into()),
-                    (DefaultView::Cards, t!("Kartlar").into()),
-                    (DefaultView::Adaptive, t!("Uyarlanabilir").into()),
-                ],
-                |s, v| s.default_view = v,
-            ),
+            dropdown("view", p, s.default_view, views, |s, v| s.default_view = v),
         ),
         // (Discussion 730: Downloads small in one pane, a new archive opened big in the other)
         card(
@@ -4805,6 +4822,27 @@ fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("Kendi düzeni olmayan klasörler ızgarada bu boyutta açılır")),
             dropdown("default-grid-size", p, s.default_grid_size, size_steps(crate::folder_view::GRID_SIZES.map(|g| g.0), 2), |s, v| s.default_grid_size = v),
         ),
+    ]);
+    if s.media_layouts && !s.sync_layout {
+        type SetView = fn(&mut Settings, Option<DefaultView>);
+        type SetSize = fn(&mut Settings, Option<u8>);
+        let groups: [(_, _, _, SetView, SetSize, SetSize); 2] = [
+            (t!("Müzik"), s.music_layout, ["music-view", "music-row", "music-grid"],
+                |s, v| s.music_layout.view = v, |s, v| s.music_layout.row_size = v, |s, v| s.music_layout.grid_size = v),
+            (t!("Videolar"), s.video_layout, ["video-view", "video-row", "video-grid"],
+                |s, v| s.video_layout.view = v, |s, v| s.video_layout.row_size = v, |s, v| s.video_layout.grid_size = v),
+        ];
+        for (title, layout, [view, row, grid], set_view, set_row, set_grid) in groups {
+            v.push(section(p, title));
+            v.push(card(p, L::LayoutGrid, t!("Varsayılan düzen"), None,
+                dropdown(view, p, layout.view, with_general(layout_choices()), set_view)));
+            v.push(card(p, L::Rows3, t!("Varsayılan satır boyutu"), None,
+                dropdown(row, p, layout.row_size, with_general(size_steps(crate::folder_view::ROW_SIZES, 1)), set_row)));
+            v.push(card(p, L::LayoutGrid, t!("Varsayılan simge boyutu"), None,
+                dropdown(grid, p, layout.grid_size, with_general(size_steps(crate::folder_view::GRID_SIZES.map(|g| g.0), 2)), set_grid)));
+        }
+    }
+    v.extend([
         section(p, t!("Sıralama ve gruplama")),
         card(
             p,
@@ -4852,7 +4890,7 @@ fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             ),
         ),
         section(p, t!("Ayrıntılar görünümü")),
-    ];
+    ]);
     let c = s.columns.clone();
     let pp = *p;
     v.push(expander(
