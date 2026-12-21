@@ -57,6 +57,8 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "recent_hidden",
     "recent_removed",
     "window",
+    "archive_window",
+    "archive_window_display",
 ];
 
 /// The keys of [`PROGRAM_KEYS`] whose value in `imported` is another than in `current` (missing counts as empty).
@@ -158,6 +160,8 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 *s = new;
                 // this machine's window placement, session and private things
                 s.window = old.window;
+                s.archive_window = old.archive_window;
+                s.archive_window_display = old.archive_window_display.clone();
                 s.session_tabs = old.session_tabs.clone();
                 s.session_panes = old.session_panes.clone();
                 s.session_tab_marks = old.session_tab_marks.clone();

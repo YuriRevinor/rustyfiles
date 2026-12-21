@@ -1183,6 +1183,7 @@ pub struct Settings {
     pub music_layout: MediaLayout,
     pub video_layout: MediaLayout,
     pub picture_layout: MediaLayout,
+    pub archive_layout: MediaLayout,
     /// The size a folder without a layout of its own opens at (Discussion 730): the row size of Details and List, and the tile size
     /// of the grid, as indexes of their size steps (0 the smallest, 4 the largest).
     pub default_row_size: u8,
@@ -1447,6 +1448,10 @@ pub struct Settings {
     pub window: Option<[f32; 5]>,
     /// Display UUID and the normal window's origin relative to that display.
     pub window_display: Option<(String, [f32; 2])>,
+    /// Last archive window placement: [x, y, width, height, maximized (0/1)].
+    pub archive_window: Option<[f32; 5]>,
+    /// Display UUID and the archive window's origin relative to that display.
+    pub archive_window_display: Option<(String, [f32; 2])>,
 
     // ---- General
     pub date_format: DatePref,
@@ -1921,6 +1926,8 @@ pub struct Settings {
     /// Where an archive opened like a folder goes (Discord, 2026-11-20: "an option/toggle to make zips open separately from the
     /// normal window").
     pub archives_open_in: ArchiveOpen,
+    /// Remember one shared placement (bounds, display, maximized) for archive windows opened via `ArchiveOpen::NewWindow`.
+    pub archive_remember_window: bool,
     /// What a click on "Sıkıştır" in the right-click menu does: compress at once in this format, or (`Menu`) only open its submenu.
     pub quick_compress: QuickCompress,
     /// The "Create archive" dialog's last format, level and part size, which the next one opens with.
@@ -2439,6 +2446,7 @@ impl Default for Settings {
             music_layout: MediaLayout::default(),
             video_layout: MediaLayout::default(),
             picture_layout: MediaLayout::default(),
+            archive_layout: MediaLayout::default(),
             default_row_size: 1,
             default_grid_size: 2,
             show_hidden: false,
@@ -2536,6 +2544,8 @@ impl Default for Settings {
             dialog_windows_apps: Vec::new(),
             window: None,
             window_display: None,
+            archive_window: None,
+            archive_window_display: None,
             date_format: DatePref::Application,
             startup: StartupPref::Continue,
             startup_pages: Vec::new(),
@@ -2741,6 +2751,7 @@ impl Default for Settings {
             spring_folders: false,
             own_thumbnails: true,
             archives_open_in: ArchiveOpen::Here,
+            archive_remember_window: false,
             open_after_extract: false,
             search_index: true,
             name_index: true,

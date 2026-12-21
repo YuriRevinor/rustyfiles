@@ -3639,5 +3639,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Başlat panelinin ya da Dock menüsünün güç menüsünde Yeniden başlat ya da Kapat seçilince onay adımı atlanır", "Skip the confirmation step when choosing Restart or Shut down in the power menu of the Start panel or Dock menu"),
     // Opt-in right-to-left languages (issue 2481, discussion 4246)
     ("Sağdan sola yerleşim yeni: bazı yerler henüz soldan sağa okunabilir.", "The right-to-left layout is new: some places may still read left to right."),
+    ("Remember archive window position and size", "Remember archive window position and size"),
+    ("Keep one shared position, size, display, and maximized state for archive windows, separate from normal windows", "Keep one shared position, size, display, and maximized state for archive windows, separate from normal windows"),
 ];
 

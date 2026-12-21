@@ -4805,7 +4805,7 @@ fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         v.push(card(
             p,
             L::Folder,
-            &format!("{} · {} / {} / {}", t!("Varsayılan düzen"), t!("Müzik"), t!("Videolar"), t!("Resimler")),
+            &format!("{} · {} / {} / {} / {}", t!("Varsayılan düzen"), t!("Müzik"), t!("Videolar"), t!("Resimler"), t!("Arşivler")),
             None,
             sw("media-layouts", p, s.media_layouts, |s, on| s.media_layouts = on),
         ));
@@ -4842,13 +4842,15 @@ fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     if s.media_layouts && !s.sync_layout {
         type SetView = fn(&mut Settings, Option<DefaultView>);
         type SetSize = fn(&mut Settings, Option<u8>);
-        let groups: [(_, _, _, SetView, SetSize, SetSize); 3] = [
+        let groups: [(_, _, _, SetView, SetSize, SetSize); 4] = [
             (t!("Müzik"), s.music_layout, ["music-view", "music-row", "music-grid"],
                 |s, v| s.music_layout.view = v, |s, v| s.music_layout.row_size = v, |s, v| s.music_layout.grid_size = v),
             (t!("Videolar"), s.video_layout, ["video-view", "video-row", "video-grid"],
                 |s, v| s.video_layout.view = v, |s, v| s.video_layout.row_size = v, |s, v| s.video_layout.grid_size = v),
             (t!("Resimler"), s.picture_layout, ["picture-view", "picture-row", "picture-grid"],
                 |s, v| s.picture_layout.view = v, |s, v| s.picture_layout.row_size = v, |s, v| s.picture_layout.grid_size = v),
+            (t!("Arşivler"), s.archive_layout, ["archive-view", "archive-row", "archive-grid"],
+                |s, v| s.archive_layout.view = v, |s, v| s.archive_layout.row_size = v, |s, v| s.archive_layout.grid_size = v),
         ];
         for (title, layout, [view, row, grid], set_view, set_row, set_grid) in groups {
             v.push(section(p, title));
@@ -5266,6 +5268,15 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 s.archives_open_in = v
             }),
         ));
+        if s.archives_open_in == A::NewWindow {
+            v.push(card(
+                p,
+                L::AppWindow,
+                t!("Remember archive window position and size"),
+                Some(t!("Keep one shared position, size, display, and maximized state for archive windows, separate from normal windows")),
+                sw("archive-remember-window", p, s.archive_remember_window, |s, v| s.archive_remember_window = v),
+            ));
+        }
     }
     v.push(card(
         p,

@@ -193,23 +193,65 @@ use crate::workspace::Workspace;
 /// Restores the window on its original display, even when displays use different scales.
 fn restored_bounds(cx: &App) -> Option<(WindowBounds, Option<DisplayId>)> {
     let prefs = cx.global::<settings::Settings>();
-    let values @ [x, y, w, h, max] = prefs.window?;
+    restored_bounds_from(prefs.window, &prefs.window_display, cx)
+}
+
+/// Restores the shared placement for archive windows opened via `ArchiveOpen::NewWindow`.
+fn restored_archive_bounds(cx: &App) -> Option<(WindowBounds, Option<DisplayId>)> {
+    let prefs = cx.global::<settings::Settings>();
+    restored_bounds_from(prefs.archive_window, &prefs.archive_window_display, cx)
+}
+
+fn restored_bounds_from(
+    window: Option<[f32; 5]>,
+    window_display: &Option<(String, [f32; 2])>,
+    cx: &App,
+) -> Option<(WindowBounds, Option<DisplayId>)> {
+    let displays: Vec<(DisplayId, Option<String>, Bounds<Pixels>, Bounds<Pixels>)> = cx
+        .displays()
+        .into_iter()
+        .map(|d| (d.id(), d.uuid().ok().map(|id| id.to_string()), d.bounds(), d.visible_bounds()))
+        .collect();
+    let primary = cx.primary_display().map(|d| (d.id(), d.bounds(), d.visible_bounds()));
+    let (wb, display) = resolve_saved_bounds(window, window_display, &displays, primary)?;
+    if window_display.is_none() && primary.is_none() {
+        let size = match wb {
+            WindowBounds::Windowed(b) | WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => b.size,
+        };
+        let b = Bounds::centered(None, size, cx);
+        let max = matches!(wb, WindowBounds::Maximized(_));
+        return Some((if max { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) }, None));
+    }
+    Some((wb, display))
+}
+
+fn resolve_saved_bounds<D: Copy>(
+    window: Option<[f32; 5]>,
+    window_display: &Option<(String, [f32; 2])>,
+    displays: &[(D, Option<String>, Bounds<Pixels>, Bounds<Pixels>)],
+    primary: Option<(D, Bounds<Pixels>, Bounds<Pixels>)>,
+) -> Option<(WindowBounds, Option<D>)> {
+    let values @ [x, y, w, h, max] = window?;
     if !values.iter().all(|v| v.is_finite()) || w < 500. || h < 350. {
         return None;
     }
     let mut b = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
-    let display = if let Some((key, [dx, dy])) = &prefs.window_display {
-        let saved = cx.displays().into_iter().find(|d| d.uuid().is_ok_and(|id| id.to_string() == *key));
-        if let Some(d) = saved.as_ref().cloned().or_else(|| cx.primary_display()) {
-            let origin = saved.filter(|_| dx.is_finite() && dy.is_finite())
-                .map(|d| d.bounds().origin + point(px(*dx), px(*dy)));
-            b = fit_window_bounds(b.size, origin, d.visible_bounds());
-            Some(d.id())
+    let display = if let Some((key, [dx, dy])) = window_display {
+        let saved = displays.iter().find(|(_, uuid, _, _)| uuid.as_deref() == Some(key.as_str()));
+        if let Some((id, _, full, visible)) = saved {
+            let origin = (dx.is_finite() && dy.is_finite()).then(|| full.origin + point(px(*dx), px(*dy)));
+            b = fit_window_bounds(b.size, origin, *visible);
+            Some(*id)
+        } else if let Some((id, _, visible)) = primary {
+            b = fit_window_bounds(b.size, None, visible);
+            Some(id)
         } else {
             None
         }
     } else {
-        b = on_primary(b.size, cx);
+        if let Some((_, _, visible)) = primary {
+            b = fit_window_bounds(b.size, None, visible);
+        }
         None
     };
     Some((if max > 0.5 { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) }, display))
@@ -267,7 +309,7 @@ fn fit_window_bounds(size: Size<Pixels>, origin: Option<Point<Pixels>>, area: Bo
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{fit_window_bounds, next_window_bounds};
+    use super::{fit_window_bounds, next_window_bounds, resolve_saved_bounds};
     use gpui_kit::{Bounds, WindowBounds, point, px, size};
 
     #[test]
@@ -292,6 +334,42 @@ mod placement_tests {
         let centered = fit_window_bounds(original.size, None, primary);
         assert_eq!(centered.center(), primary.center());
         assert_eq!(centered.size, original.size);
+    }
+
+    #[test]
+    fn saved_bounds_restore_display_maximized_and_fallback_when_disconnected() {
+        let primary_full = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
+        let primary_vis = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1040.)));
+        let secondary_full = Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1080.)));
+        let secondary_vis = Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1040.)));
+
+        let both = [
+            (1u32, Some("primary".to_string()), primary_full, primary_vis),
+            (2u32, Some("secondary".to_string()), secondary_full, secondary_vis),
+        ];
+        let saved = Some([-1800., 80., 960., 680., 1.]);
+        let disp = Some(("secondary".to_string(), [120., 80.]));
+
+        // Restores on secondary display with maximized state and relative offset.
+        let (wb, id) = resolve_saved_bounds(saved, &disp, &both, Some((1u32, primary_full, primary_vis))).unwrap();
+        assert_eq!(id, Some(2u32));
+        assert_eq!(wb, WindowBounds::Maximized(Bounds::new(point(px(-1800.), px(80.)), size(px(960.), px(680.)))));
+
+        // When secondary display is disconnected, falls back to primary visible center while keeping maximized state.
+        let only_primary = [(1u32, Some("primary".to_string()), primary_full, primary_vis)];
+        let (wb, id) = resolve_saved_bounds(saved, &disp, &only_primary, Some((1u32, primary_full, primary_vis))).unwrap();
+        assert_eq!(id, Some(1u32));
+        match wb {
+            WindowBounds::Maximized(b) => {
+                assert_eq!(b.size, size(px(960.), px(680.)));
+                assert_eq!(b.center(), primary_vis.center());
+            }
+            other => panic!("expected maximized fallback, got {other:?}"),
+        }
+
+        // Invalid dimensions or NaN are rejected.
+        assert_eq!(resolve_saved_bounds(Some([0., 0., 400., 300., 0.]), &disp, &both, Some((1u32, primary_full, primary_vis))), None);
+        assert_eq!(resolve_saved_bounds(Some([f32::NAN, 0., 900., 600., 0.]), &disp, &both, Some((1u32, primary_full, primary_vis))), None);
     }
 }
 
@@ -663,11 +741,17 @@ fn open_main_window_handle(
     if !workspace::any_main_window(cx) {
         installer::count_window_from_none(cx);
     }
-    let (bounds, display_id) = match bounds {
-        Some(bounds) => (bounds, None),
-        None => {
-            let placed = if workspace::any_main_window(cx) { like_open_window(cx) } else { restored_bounds(cx) };
-            placed.unwrap_or_else(|| (WindowBounds::Windowed(on_primary(size(px(1280.), px(800.)), cx)), None))
+    let (bounds, display_id) = if start.is_archive() && cx.global::<settings::Settings>().archive_remember_window {
+        restored_archive_bounds(cx)
+            .or_else(|| bounds.map(|b| (b, None)))
+            .unwrap_or_else(|| (WindowBounds::Windowed(on_primary(size(px(1280.), px(800.)), cx)), None))
+    } else {
+        match bounds {
+            Some(bounds) => (bounds, None),
+            None => {
+                let placed = if workspace::any_main_window(cx) { like_open_window(cx) } else { restored_bounds(cx) };
+                placed.unwrap_or_else(|| (WindowBounds::Windowed(on_primary(size(px(1280.), px(800.)), cx)), None))
+            }
         }
     };
     let options = WindowOptions {
