@@ -1874,6 +1874,9 @@ impl Render for QuickSearch {
                     .group("qs-row")
                     .relative()
                     .h(px(ROW_H))
+                    // the list has a max height and scrolls: a row that may shrink is pressed down to its icon instead when
+                    // the results are taller than the list (a letter or two typed), and the rows touch (issue 4416)
+                    .flex_shrink_0()
                     .px_2()
                     .gap_3()
                     .items_center()

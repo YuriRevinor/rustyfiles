@@ -5639,10 +5639,11 @@ impl Workspace {
                                 })
                                 .child(Icon::new(L::SquareTerminal).size(px(12.)))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |_this, _, _, cx| {
+                                .on_click(cx.listener(move |_this, ev: &ClickEvent, _, cx| {
                                     let dir = dir.clone();
-                                    // (inalterm when it is the terminal chosen, as the menu's row; a Discord report, 2026-12-19)
-                                    crate::ctx_menu::open_terminal(dir);
+                                    // (inalterm when it is the terminal chosen, as the menu's row; a Discord report, 2026-12-19;
+                                    // Ctrl+Shift+click as administrator, issue 4619)
+                                    crate::ctx_menu::open_terminal_on_click(dir, &ev.modifiers());
                                 })),
                         )
                     })
@@ -6217,10 +6218,11 @@ impl Workspace {
                         })
                         .child(Icon::new(L::SquareTerminal).size(px(12.)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |_this, _, _, cx| {
+                        .on_click(cx.listener(move |_this, ev: &ClickEvent, _, cx| {
                             let dir = dir.clone();
-                            // (inalterm when it is the terminal chosen, as the menu's row; a Discord report, 2026-12-19)
-                            crate::ctx_menu::open_terminal(dir);
+                            // (inalterm when it is the terminal chosen, as the menu's row; a Discord report, 2026-12-19;
+                            // Ctrl+Shift+click as administrator, issue 4619)
+                            crate::ctx_menu::open_terminal_on_click(dir, &ev.modifiers());
                         })),
                 )
             })
@@ -7660,7 +7662,15 @@ impl Workspace {
                     cmd("cb-edit", L::FilePen, "Metin düzenleyicide düzenle  (F4)", has_sel, look("edit"), cx, |_, w, cx| w.dispatch_action(Box::new(EditFiles), cx)).into_any_element()
                 }),
                 "terminal" => extra("terminal").then(|| {
-                    cmd("cb-terminal", L::SquareTerminal, "Terminalde aç  (Ctrl+Shift+`)", in_folder, look("terminal"), cx, |_, w, cx| w.dispatch_action(Box::new(OpenTerminal), cx)).into_any_element()
+                    // (Ctrl+Shift+click: as administrator, as in Explorer, issue 4619)
+                    cmd("cb-terminal", L::SquareTerminal, "Terminalde aç  (Ctrl+Shift+`)", in_folder, look("terminal"), cx, |_, w, cx| {
+                        if crate::ctx_menu::wants_admin_terminal(&w.modifiers()) {
+                            w.dispatch_action(Box::new(OpenTerminalAdmin), cx)
+                        } else {
+                            w.dispatch_action(Box::new(OpenTerminal), cx)
+                        }
+                    })
+                    .into_any_element()
                 }),
                 // (off unless asked for: a discussion of 2026-11-30)
                 "terminaladmin" => extra("terminaladmin").then(|| {
