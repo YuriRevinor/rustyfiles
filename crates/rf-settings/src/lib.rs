@@ -1182,6 +1182,7 @@ pub struct Settings {
     pub media_layouts: bool,
     pub music_layout: MediaLayout,
     pub video_layout: MediaLayout,
+    pub picture_layout: MediaLayout,
     /// The size a folder without a layout of its own opens at (Discussion 730): the row size of Details and List, and the tile size
     /// of the grid, as indexes of their size steps (0 the smallest, 4 the largest).
     pub default_row_size: u8,
@@ -2437,6 +2438,7 @@ impl Default for Settings {
             media_layouts: false,
             music_layout: MediaLayout::default(),
             video_layout: MediaLayout::default(),
+            picture_layout: MediaLayout::default(),
             default_row_size: 1,
             default_grid_size: 2,
             show_hidden: false,

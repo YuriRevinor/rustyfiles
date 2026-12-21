@@ -5262,6 +5262,7 @@ struct PendingLayout {
 enum MediaKind {
     Music,
     Video,
+    Picture,
 }
 
 impl PendingLayout {
@@ -5272,6 +5273,7 @@ impl PendingLayout {
         let layout = match kind {
             MediaKind::Music => s.music_layout,
             MediaKind::Video => s.video_layout,
+            MediaKind::Picture => s.picture_layout,
         };
         // A size alone still lets the general adaptive view choose between details and tiles.
         self.adaptive &= layout.view.is_none();
@@ -5284,7 +5286,7 @@ fn media_kind(path: &Path, entries: &[Entry]) -> Option<MediaKind> {
     use rf_win::known::KnownFolder;
     static ROOTS: std::sync::OnceLock<Vec<(PathBuf, MediaKind)>> = std::sync::OnceLock::new();
     let roots = ROOTS.get_or_init(|| {
-        [(KnownFolder::Music, MediaKind::Music), (KnownFolder::Videos, MediaKind::Video)]
+        [(KnownFolder::Music, MediaKind::Music), (KnownFolder::Videos, MediaKind::Video), (KnownFolder::Pictures, MediaKind::Picture)]
             .into_iter()
             .filter_map(|(folder, kind)| folder.path().map(|p| (PathBuf::from(p.to_string_lossy().to_lowercase()), kind)))
             .collect()
@@ -5297,12 +5299,17 @@ fn classify_media(path: &Path, roots: &[(PathBuf, MediaKind)], entries: &[Entry]
     if let Some((_, kind)) = roots.iter().filter(|(root, _)| here.starts_with(root)).max_by_key(|(root, _)| root.components().count()) {
         return Some(*kind);
     }
-    let (mut total, mut music, mut video) = (0usize, 0usize, 0usize);
+    let (mut total, mut music, mut video, mut pictures) = (0usize, 0usize, 0usize, 0usize);
     for entry in entries.iter().filter(|e| !e.is_dir()) {
+        // A subtitle per episode or lyrics per track should not halve the media share.
+        if matches!(entry.ext.as_ref(), "ass" | "ssa" | "srt" | "vtt" | "sub" | "sup" | "smi" | "sami" | "ttml" | "lrc" | "nfo" | "xmp") {
+            continue;
+        }
         total += 1;
         match icons::category(entry) {
             icons::Category::Audio => music += 1,
             icons::Category::Video => video += 1,
+            icons::Category::Image => pictures += 1,
             _ => {}
         }
     }
@@ -5310,6 +5317,8 @@ fn classify_media(path: &Path, roots: &[(PathBuf, MediaKind)], entries: &[Entry]
         Some(MediaKind::Music)
     } else if video > total / 2 {
         Some(MediaKind::Video)
+    } else if pictures > total / 2 {
+        Some(MediaKind::Picture)
     } else {
         None
     }
@@ -14592,11 +14601,13 @@ mod known_kind_tests {
         s.media_layouts = true;
         s.music_layout.view = Some(DefaultView::List);
         s.video_layout.grid_size = Some(3);
+        s.picture_layout.row_size = Some(2);
         assert_eq!(PendingLayout::default().media_override(Music, &s), None);
         s.sync_layout = true;
         assert_eq!(pending.media_override(Music, &s), None);
         s.sync_layout = false;
         assert_eq!(pending.media_override(Video, &s), Some(s.video_layout));
+        assert_eq!(pending.media_override(Picture, &s), Some(s.picture_layout));
         assert!(pending.adaptive);
         assert_eq!(pending.media_override(Music, &s), Some(s.music_layout));
         assert!(!pending.adaptive);
@@ -14607,7 +14618,7 @@ mod known_kind_tests {
         use super::{MediaKind::*, classify_media};
         use rf_core::{Entry, EntryKind};
         use std::path::Path;
-        let roots = [(r"D:\music".into(), Music), (r"D:\music\clips".into(), Video)];
+        let roots = [(r"D:\music".into(), Music), (r"D:\music\clips".into(), Video), (r"D:\pictures".into(), Picture)];
         let file = |name| Entry::new(name, EntryKind::File, 0, 0, 0, 0);
         let dir = Entry::new("album.mp4", EntryKind::Dir, 0, 0, 0, 0);
         let classify = |path: &str, items: &[Entry]| classify_media(Path::new(path), &roots, items);
@@ -14615,10 +14626,29 @@ mod known_kind_tests {
         assert_eq!(classify(r"d:\Music\Album", &[file("a.mp4")]), Some(Music));
         assert_eq!(classify(r"D:\music\Clips\live", &[file("a.flac")]), Some(Video));
         assert_eq!(classify(r"D:\Music old", &[]), None);
+        assert_eq!(classify(r"D:\Pictures", &[]), Some(Picture));
+        assert_eq!(classify(r"D:\Pictures\Camera", &[file("a.mp4")]), Some(Picture));
+        assert_eq!(classify(r"D:\other", &[file("a.JPG"), file("b.webp"), file("c.txt")]), Some(Picture));
         assert_eq!(classify(r"D:\other", &[dir, file("a.MP3")]), Some(Music));
         assert_eq!(classify(r"D:\other", &[file("a.mp4"), file("b.mkv"), file("c.txt")]), Some(Video));
         assert_eq!(classify(r"D:\other", &[file("a.mp3"), file("b.mp4")]), None);
         assert_eq!(classify(r"D:\other", &[file("a.mp4"), file("b.jpg")]), None);
+    }
+
+    #[test]
+    fn media_layout_ignores_sidecars_but_counts_ordinary_files() {
+        use super::{MediaKind::*, classify_media};
+        use rf_core::{Entry, EntryKind};
+        let file = |name: &str| Entry::new(name, EntryKind::File, 0, 0, 0, 0);
+        let classify = |items: &[Entry]| classify_media(std::path::Path::new(r"E:\shows"), &[], items);
+        let episodes: Vec<_> = (1..=11).flat_map(|n| [file(&format!("{n}.mkv")), file(&format!("{n}.ASS"))]).collect();
+        assert_eq!(classify(&episodes), Some(Video));
+        assert_eq!(classify(&[file("a.mp4"), file("a.srt"), file("a.vtt"), file("a.nfo")]), Some(Video));
+        assert_eq!(classify(&[file("a.flac"), file("a.lrc")]), Some(Music));
+        assert_eq!(classify(&[file("a.dng"), file("a.xmp")]), Some(Picture));
+        assert_eq!(classify(&[file("a.ass"), file("a.nfo")]), None);
+        assert_eq!(classify(&[file("a.mkv"), file("a.ass"), file("b.jpg")]), None);
+        assert_eq!(classify(&[file("a.mkv"), file("a.ass"), file("b.txt")]), None);
     }
 
     #[test]
