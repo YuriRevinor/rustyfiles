@@ -571,6 +571,7 @@ const KEEP_MAX_ENTRIES: u32 = 20_000;
 /// The paths a drop goes on with: an item of another program's in the temporary folder is given a hard-linked copy of its own in the
 /// drops' folder, which the source cannot take away. Anything else, and anything that cannot be linked, is left as it was.
 pub fn keep_dropped(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    crate::dnd::bandizip::note_drop(paths.is_empty());
     if crate::dnd::our_drag_running() {
         return paths;
     }

@@ -15014,6 +15014,11 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
 }
 
 fn valid_item_drop(sources: &[PathBuf], target: &std::path::Path, is_dir: bool) -> bool {
+    // Bandizip sends an empty file list and needs the hovered directory before it extracts anything.
+    #[cfg(windows)]
+    if sources.is_empty() {
+        return is_dir && rf_win::dnd::bandizip::directory_target();
+    }
     !sources.is_empty() && if is_dir {
         !rf_win::dnd::is_invalid_drop(sources, target)
     } else {
