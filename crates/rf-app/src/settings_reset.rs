@@ -167,7 +167,7 @@ pub fn changed_all(settings: &Settings) -> Vec<&'static str> {
 /// discover it from; the test also holds it against the default's table, so a serde rename fails loudly instead of silently.
 const FIELD_NAMES: &[&str] = &[
 
-    "theme", "language", "default_view", "media_layouts", "music_layout", "video_layout", "default_row_size", "default_grid_size", "show_hidden",
+    "theme", "language", "default_view", "media_layouts", "music_layout", "video_layout", "picture_layout", "default_row_size", "default_grid_size", "show_hidden",
     "preview_open", "picker_preview_open", "picker_sidebar_rail", "picker_see_through", 
     "picker_size", "sidebar_open", "sidebar_rail", "sidebar_width", "explorer_sidebar_width", 
     "sidebar_hidden", "sidebar_folded", "sidebar_text_percent", "sidebar_compact", 
@@ -269,7 +269,7 @@ const FIELDS_ON: &[(Sub, &[&str])] = &[
     (Sub::Tabs, &["ctrl_9_last_tab", "ctrl_number_tabs", "focus_new_tab", "last_tab_close", "launch_in_new_window", "reuse_window_on_launch", "new_tab_address", "new_tab_folder", "new_tab_opens", "pages_in_new_tab", "reuse_existing_tab", "sessions_in_this_window", "tab_close_buttons", "tab_shows_path", "tab_terminal_button", "tabs_fit_names", "tabs_reach_top"]),
     (Sub::TwinPane, &["dual_pane_close", "dual_pane_new_tabs", "dual_pane_paths", "pane_nav_buttons", "dual_pane_split", "dual_pane_tab_card", "dual_pane_tab_titles", "dual_pane_vertical", "reveal_single_pane"]),
     (Sub::FilesView, &["alternating_rows", "columns", "compact_items", "files_first", "heatmap", "hide_shortcut_arrows", "hide_shortcut_extensions", "list_columns_first", "list_item_width", "list_thumbnails", "parent_row", "show_checkboxes", "show_dot_files", "show_extensions", "show_hidden", "show_overlays", "show_system_files", "show_thumbnails", "thumb_app_badge", "tile_name_lines", "tile_size_line", "video_badge", "video_badge_corner", "windows_placeholder_icons", "windows_preview_icons"]),
-    (Sub::FilesLayout, &["columns", "ctrl_wheel_layouts", "ctrl_wheel_scrolls", "pinch_zoom", "default_grid_size", "default_group", "default_row_size", "default_sort", "default_sort_desc", "default_sort_then", "default_view", "media_layouts", "music_layout", "video_layout", "files_first", "folders_first", "list_columns_first", "list_item_width", "sync_layout"]),
+    (Sub::FilesLayout, &["columns", "ctrl_wheel_layouts", "ctrl_wheel_scrolls", "pinch_zoom", "default_grid_size", "default_group", "default_row_size", "default_sort", "default_sort_desc", "default_sort_then", "default_view", "media_layouts", "music_layout", "video_layout", "picture_layout", "files_first", "folders_first", "list_columns_first", "list_item_width", "sync_layout"]),
     (Sub::FilesBehaviour, &["address_commands", "address_real_names", "backspace_to_parent", "double_click_up", "filter_arrow_navigation", "item_hover_details", "open_folders_in_new_tab", "row_selection_box", "select_on_hover", "select_previous_on_up", "show_hidden", "single_click", "tc_keys", "tc_confirm_ops", "tc_arrows_unmark", "this_pc_opens_home", "type_to_filter", "type_to_search"]),
     (Sub::FilesDelete, &["confirm_delete", "delete_to_bin", "fast_recycle", "fix_name_characters", "rename_new_item", "rename_several_in_place", "warn_extension_change"]),
     (Sub::FilesCopy, &["copy_disk_kinds", "copy_speed_limit", "copy_verify", "fast_file_ops", "plain_drag", "spring_folders", "wsl_drop_zone"]),
@@ -319,15 +319,21 @@ mod tests {
         s.media_layouts = true;
         s.music_layout = MediaLayout { view: Some(DefaultView::List), row_size: Some(0), grid_size: None };
         s.video_layout = MediaLayout { view: Some(DefaultView::Cards), row_size: None, grid_size: Some(4) };
+        let old = Settings::parse_lenient_pub("media_layouts = true\n[video_layout]\nview = \"cards\"\n").unwrap();
+        assert_eq!(old.video_layout.view, Some(DefaultView::Cards));
+        assert_eq!(old.picture_layout, MediaLayout::default());
+        s.picture_layout = MediaLayout { view: Some(DefaultView::Grid), row_size: Some(2), grid_size: Some(5) };
         let mut loaded = Settings::parse_lenient_pub(&toml::to_string(&s).unwrap()).unwrap();
         assert!(loaded.media_layouts);
         assert_eq!(loaded.default_view, DefaultView::Grid);
         assert_eq!(loaded.music_layout, s.music_layout);
         assert_eq!(loaded.video_layout, s.video_layout);
+        assert_eq!(loaded.picture_layout, s.picture_layout);
         reset_fields(&mut loaded, Sub::FilesLayout);
         assert!(!loaded.media_layouts);
         assert_eq!(loaded.music_layout, MediaLayout::default());
         assert_eq!(loaded.video_layout, MediaLayout::default());
+        assert_eq!(loaded.picture_layout, MediaLayout::default());
     }
 
     /// Every field is accounted for exactly as named: on a page, kept always, kept private, or reset-all only. A new field of
