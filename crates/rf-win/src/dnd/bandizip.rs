@@ -50,11 +50,12 @@ fn destination(dir: &Path) -> Option<[u16; 260]> {
 }
 
 // The mapping is 525 bytes: version, state, then a NUL-terminated UTF-16 path.
-// Only claim an unanswered v1 request, and publish the ready flag last.
+// Bandizip resets only the state byte back to 1 after consuming a drop, leaving the previous path behind.
+// Only claim a pending v1 request, and publish the ready flag last.
 // SAFETY: the caller holds the mutex and a writable, aligned view of at least 525 bytes.
 unsafe fn reply(view: *mut u8, path: &[u16; 260]) {
     unsafe {
-        if view.read_volatile() == 1 && view.add(1).read_volatile() == 1 && view.add(2).cast::<u16>().read_volatile() == 0 {
+        if view.read_volatile() == 1 && view.add(1).read_volatile() == 1 {
             std::ptr::copy_nonoverlapping(path.as_ptr(), view.add(2).cast::<u16>(), path.len());
             view.add(1).write_volatile(2);
         }
@@ -101,22 +102,28 @@ mod tests {
     }
 
     #[test]
-    fn bandizip_only_answers_an_empty_pending_v1_request() {
-        let dir = Path::new(r"C:\子目录 A");
-        let path = destination(dir).unwrap();
+    fn bandizip_only_answers_pending_v1_requests() {
+        let first_path = destination(Path::new(r"C:\子目录 A\更长的路径")).unwrap();
+        let second_path = destination(Path::new(r"C:\短")).unwrap();
         let mut data = [0u16; 263];
-        for (header, first) in [([0, 1], 0), ([2, 1], 0), ([1, 0], 0), ([1, 2], 0), ([1, 1], 65)] {
+        for header in [[0, 1], [2, 1], [1, 0], [1, 2]] {
             data[0] = u16::from_le_bytes(header);
-            data[1] = first;
             let before = data;
-            unsafe { reply(data.as_mut_ptr().cast(), &path) };
+            unsafe { reply(data.as_mut_ptr().cast(), &first_path) };
             assert_eq!(data, before);
         }
-        data[1] = 0;
+        data[0] = u16::from_le_bytes([1, 1]);
         data[261] = 42;
-        unsafe { reply(data.as_mut_ptr().cast(), &path) };
+        unsafe { reply(data.as_mut_ptr().cast(), &first_path) };
         assert_eq!(data[0].to_le_bytes(), [1, 2]);
-        assert_eq!(&data[1..261], &path);
+        assert_eq!(&data[1..261], &first_path);
+        assert_eq!(data[261], 42);
+
+        // Bandizip resets only the state byte back to 1 between drops from the same window.
+        data[0] = u16::from_le_bytes([1, 1]);
+        unsafe { reply(data.as_mut_ptr().cast(), &second_path) };
+        assert_eq!(data[0].to_le_bytes(), [1, 2]);
+        assert_eq!(&data[1..261], &second_path);
         assert_eq!(data[261], 42);
     }
 
