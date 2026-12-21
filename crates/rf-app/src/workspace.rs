@@ -949,6 +949,8 @@ pub struct Workspace {
     open_libraries: std::collections::HashSet<PathBuf>,
     /// This window answers another app's Open/Save dialog (see `picker`).
     picker: Option<std::rc::Rc<crate::picker::PickSession>>,
+    /// This window was opened for an archive via `ArchiveOpen::NewWindow` (keeps its own placement when enabled).
+    archive_window: bool,
     /// The menu of an address bar arrow that is open, and the folder it lists (`None`: the drives). While it is open, resting on
     /// another arrow opens that one's menu, as in Explorer (Discord, 2026-12-13).
     crumb_open: Option<(Option<PathBuf>, Entity<crate::fluent_menu::MenuView>)>,
@@ -1018,25 +1020,30 @@ impl MainPlacement {
         Some(Self { bounds, display })
     }
 
-    fn apply(self, settings: &mut crate::settings::Settings) {
-        settings.window = Some(self.bounds);
-        settings.window_display = self.display;
+    fn apply(self, archive_window: bool, settings: &mut crate::settings::Settings) {
+        if archive_window && settings.archive_remember_window {
+            settings.archive_window = Some(self.bounds);
+            settings.archive_window_display = self.display;
+        } else {
+            settings.window = Some(self.bounds);
+            settings.window_display = self.display;
+        }
     }
 }
 
 #[derive(Default)]
-struct MainPlacements(std::collections::HashMap<WindowId, MainPlacement>);
+struct MainPlacements(std::collections::HashMap<WindowId, (bool, MainPlacement)>);
 impl Global for MainPlacements {}
 
-fn remember_placement(window: &Window, cx: &mut App) {
+fn remember_placement(window: &Window, archive_window: bool, cx: &mut App) {
     if let Some(placement) = MainPlacement::capture(window, cx) {
-        cx.default_global::<MainPlacements>().0.insert(window.window_handle().window_id(), placement);
+        cx.default_global::<MainPlacements>().0.insert(window.window_handle().window_id(), (archive_window, placement));
     }
 }
 
 pub(crate) fn save_closed_placement(id: WindowId, cx: &mut App) {
-    if let Some(placement) = cx.default_global::<MainPlacements>().0.remove(&id) {
-        cx.update_global::<crate::settings::Settings, _>(|s, _| placement.apply(s));
+    if let Some((archive_window, placement)) = cx.default_global::<MainPlacements>().0.remove(&id) {
+        cx.update_global::<crate::settings::Settings, _>(|s, _| placement.apply(archive_window, s));
         cx.global::<crate::settings::Settings>().save();
     }
 }
@@ -1845,7 +1852,14 @@ pub(crate) fn has_browser_window(cx: &App) -> bool {
 pub(crate) enum WindowStart {
     Default,
     At(Location),
+    Archive(Location),
     RestoreAndAdd(Location),
+}
+
+impl WindowStart {
+    pub(crate) fn is_archive(&self) -> bool {
+        matches!(self, Self::Archive(_))
+    }
 }
 
 impl From<Option<Location>> for WindowStart {
@@ -2665,10 +2679,11 @@ impl Workspace {
         .detach();
         // Keep the latest placement while the HWND is alive. Closing the native frame can
         // destroy it before GPUI is able to update the workspace from its should-close callback.
-        remember_placement(window, cx);
+        let archive_window = start.is_archive();
+        remember_placement(window, archive_window, cx);
         cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
             if this.picker.is_none() {
-                remember_placement(window, cx);
+                remember_placement(window, this.archive_window, cx);
             }
             this.preview.update(cx, |pv, _| pv.invalidate_host());
             cx.notify();
@@ -2802,6 +2817,7 @@ impl Workspace {
             side_tree: Default::default(),
             open_libraries: Default::default(),
             picker: None,
+            archive_window,
             crumb_open: None,
             picker_size_gen: 0,
             viewport_w: 1300.,
@@ -2817,7 +2833,7 @@ impl Workspace {
         };
         let (start, extra_tab) = match start {
             WindowStart::Default => (None, None),
-            WindowStart::At(loc) => (Some(loc), None),
+            WindowStart::At(loc) | WindowStart::Archive(loc) => (Some(loc), None),
             WindowStart::RestoreAndAdd(loc) => (None, Some(loc)),
         };
         match start {
@@ -3045,17 +3061,18 @@ impl Workspace {
         }
         let placement = MainPlacement::capture(window, cx);
         if let Some(placement) = &placement {
-            cx.default_global::<MainPlacements>().0.insert(window.window_handle().window_id(), placement.clone());
+            cx.default_global::<MainPlacements>().0.insert(window.window_handle().window_id(), (self.archive_window, placement.clone()));
         }
         let (tabs, panes, marks) = self.session_now(cx);
         let active = self.active;
+        let archive_window = self.archive_window;
         cx.update_global::<crate::settings::Settings, _>(|s, _| {
             s.session_tabs = tabs;
             s.session_panes = panes;
             s.session_tab_marks = marks;
             s.session_active = active;
             if let Some(placement) = placement {
-                placement.apply(s);
+                placement.apply(archive_window, s);
             }
         });
         // synchronous: the process is about to exit
@@ -3373,6 +3390,15 @@ impl Workspace {
                 b.origin.y += px(36.);
                 cx.defer(move |cx| {
                     crate::open_main_window_in_front_at(Some(loc), Some(WindowBounds::Windowed(b)), cx);
+                });
+            }
+            FolderEvent::OpenArchiveInNewWindow(loc) => {
+                let loc = loc.clone();
+                let mut b = window.bounds();
+                b.origin.x += px(36.);
+                b.origin.y += px(36.);
+                cx.defer(move |cx| {
+                    crate::open_main_window_in_front_with_start(WindowStart::Archive(loc), Some(WindowBounds::Windowed(b)), cx);
                 });
             }
             FolderEvent::QuickLook => this.toggle_quick_look(cx),
@@ -7809,7 +7835,8 @@ impl Workspace {
             })
             .child(div().flex_1())
             .children(moved_right)
-            .when(has_groups, |d| {
+            // (it can be hidden like the other buttons: in the Photos layout every list is in groups, issue 4637)
+            .when(has_groups && on("groups"), |d| {
                 let tip = if all_folded { t!("Tüm grupları genişlet") } else { t!("Tüm grupları daralt") };
                 d.child(
                     div()
@@ -13729,6 +13756,41 @@ mod picker_single_pane_tests {
             assert!(super::should_reuse_tab(&page, false));
             assert!(super::should_reuse_tab(&page, true));
         }
+    }
+
+    #[test]
+    fn archive_and_normal_placements_stay_isolated_when_enabled() {
+        use super::{MainPlacement, WindowStart};
+        let mut s = crate::settings::Settings::default();
+        s.archive_remember_window = true;
+
+        let normal = MainPlacement { bounds: [100., 120., 1280., 800., 0.], display: Some(("disp-1".into(), [100., 120.])) };
+        let archive = MainPlacement { bounds: [1960., 60., 960., 640., 1.], display: Some(("disp-2".into(), [40., 60.])) };
+
+        normal.clone().apply(false, &mut s);
+        archive.clone().apply(true, &mut s);
+        assert_eq!(s.window, Some(normal.bounds));
+        assert_eq!(s.window_display, normal.display);
+        assert_eq!(s.archive_window, Some(archive.bounds));
+        assert_eq!(s.archive_window_display, archive.display);
+
+        // Closing another normal window does not overwrite archive placement.
+        let normal2 = MainPlacement { bounds: [200., 220., 1100., 700., 0.], display: Some(("disp-1".into(), [200., 220.])) };
+        normal2.clone().apply(false, &mut s);
+        assert_eq!(s.window, Some(normal2.bounds));
+        assert_eq!(s.archive_window, Some(archive.bounds));
+        assert_eq!(s.archive_window_display, archive.display);
+
+        // When disabled, closing an archive window falls back to normal placement and leaves stored archive placement untouched.
+        s.archive_remember_window = false;
+        let archive_when_off = MainPlacement { bounds: [300., 320., 900., 600., 0.], display: Some(("disp-1".into(), [300., 320.])) };
+        archive_when_off.clone().apply(true, &mut s);
+        assert_eq!(s.window, Some(archive_when_off.bounds));
+        assert_eq!(s.archive_window, Some(archive.bounds));
+
+        assert!(WindowStart::Archive(Location::Home).is_archive());
+        assert!(!WindowStart::At(Location::Home).is_archive());
+        assert!(!WindowStart::Default.is_archive());
     }
 }
 

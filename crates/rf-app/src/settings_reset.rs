@@ -59,7 +59,7 @@ const KEEP_PRIVATE: &[&str] = &[
     "dialog_folders", "dialog_last_folders", "dock_weather_city", "ferry_inbox", "ferry_name", 
     "picker_preview_open", "picker_search_everywhere", "picker_size", "props_size", 
     "recent_cleared_ms", "saved_sessions", "search_history", "session_active", "session_panes", 
-    "session_tab_marks", "session_tabs", "sidebar_folded", "window", "window_display", 
+    "session_tab_marks", "session_tabs", "sidebar_folded", "window", "window_display", "archive_window", "archive_window_display", 
 ];
 
 /// Fields that belong to no page: only the reset-all puts them back (the legacy switches are migrated on load, so the file
@@ -167,7 +167,7 @@ pub fn changed_all(settings: &Settings) -> Vec<&'static str> {
 /// discover it from; the test also holds it against the default's table, so a serde rename fails loudly instead of silently.
 const FIELD_NAMES: &[&str] = &[
 
-    "theme", "language", "default_view", "media_layouts", "music_layout", "video_layout", "picture_layout", "default_row_size", "default_grid_size", "show_hidden",
+    "theme", "language", "default_view", "media_layouts", "music_layout", "video_layout", "picture_layout", "archive_layout", "default_row_size", "default_grid_size", "show_hidden",
     "preview_open", "picker_preview_open", "picker_sidebar_rail", "picker_see_through", 
     "picker_size", "sidebar_open", "sidebar_rail", "sidebar_width", "explorer_sidebar_width", 
     "sidebar_hidden", "sidebar_folded", "sidebar_text_percent", "sidebar_compact", 
@@ -185,7 +185,7 @@ const FIELD_NAMES: &[&str] = &[
     "tips_off", "tips_done", "tips_waiting", "tip_answered_ms", "adaptive_offered", 
     "background_offered", "background_notice_due", "flight_offered", "show_extensions", "hide_shortcut_extensions", "hide_shortcut_arrows", 
     "keybindings", "dialog_folders", "dialog_last_folders", "dialog_windows_apps", "window", 
-    "window_display", "date_format", "startup", "startup_pages", "focus_new_tab", "reuse_existing_tab", "new_tab_opens", 
+    "window_display", "archive_window", "archive_window_display", "date_format", "startup", "startup_pages", "focus_new_tab", "reuse_existing_tab", "new_tab_opens", 
     "new_tab_folder", "last_tab_close", "tab_close_buttons", "tabs_reach_top", "menu_side_buttons", 
     "menu_show_all", "new_tab_address", "backspace_to_parent", "tc_keys", "tc_confirm_ops", "tc_arrows_unmark", "this_pc_opens_home", "ctrl_number_tabs", 
     "ctrl_9_last_tab", "pages_in_new_tab", "item_hover_details", "launch_in_new_window", "reuse_window_on_launch", 
@@ -219,7 +219,7 @@ const FIELD_NAMES: &[&str] = &[
     "sidebar_recycle_place", "recycle_pin_position", "addons_auto_update", "sidebar_drive_space", 
     "sidebar_drive_bars", "sidebar_drive_free", "sidebar_network_drives_apart", "sidebar_tree", 
     "sidebar_tree_follow", "address_commands", "address_real_names", "browse_archives", "archive_remember_passwords", 
-    "archives_open_in", "quick_compress", "quick_extract", "plain_drag", "spring_folders", 
+    "archives_open_in", "archive_remember_window", "quick_compress", "quick_extract", "plain_drag", "spring_folders", 
     "own_thumbnails", "open_after_extract", "extract_taken", "search_index", "name_index", "index_excluded", 
     "index_hard_drives", "index_drives", "index_clouds", "ide_button", "ide_path", "terminal_path", 
     "terminal_profile", "terminal_arguments", "text_editor_path", "git_path", "git_integration", "show_flatten",
@@ -269,11 +269,11 @@ const FIELDS_ON: &[(Sub, &[&str])] = &[
     (Sub::Tabs, &["ctrl_9_last_tab", "ctrl_number_tabs", "focus_new_tab", "last_tab_close", "launch_in_new_window", "reuse_window_on_launch", "new_tab_address", "new_tab_folder", "new_tab_opens", "pages_in_new_tab", "reuse_existing_tab", "sessions_in_this_window", "tab_close_buttons", "tab_shows_path", "tab_terminal_button", "tabs_fit_names", "tabs_reach_top"]),
     (Sub::TwinPane, &["dual_pane_close", "dual_pane_new_tabs", "dual_pane_paths", "pane_nav_buttons", "dual_pane_split", "dual_pane_tab_card", "dual_pane_tab_titles", "dual_pane_vertical", "reveal_single_pane"]),
     (Sub::FilesView, &["alternating_rows", "columns", "compact_items", "files_first", "heatmap", "hide_shortcut_arrows", "hide_shortcut_extensions", "list_columns_first", "list_item_width", "list_thumbnails", "parent_row", "show_checkboxes", "show_dot_files", "show_extensions", "show_hidden", "show_overlays", "show_system_files", "show_thumbnails", "thumb_app_badge", "tile_name_lines", "tile_size_line", "video_badge", "video_badge_corner", "windows_placeholder_icons", "windows_preview_icons"]),
-    (Sub::FilesLayout, &["columns", "ctrl_wheel_layouts", "ctrl_wheel_scrolls", "pinch_zoom", "default_grid_size", "default_group", "default_row_size", "default_sort", "default_sort_desc", "default_sort_then", "default_view", "media_layouts", "music_layout", "video_layout", "picture_layout", "files_first", "folders_first", "list_columns_first", "list_item_width", "sync_layout"]),
+    (Sub::FilesLayout, &["columns", "ctrl_wheel_layouts", "ctrl_wheel_scrolls", "pinch_zoom", "default_grid_size", "default_group", "default_row_size", "default_sort", "default_sort_desc", "default_sort_then", "default_view", "media_layouts", "music_layout", "video_layout", "picture_layout", "archive_layout", "files_first", "folders_first", "list_columns_first", "list_item_width", "sync_layout"]),
     (Sub::FilesBehaviour, &["address_commands", "address_real_names", "backspace_to_parent", "double_click_up", "filter_arrow_navigation", "item_hover_details", "open_folders_in_new_tab", "row_selection_box", "select_on_hover", "select_previous_on_up", "show_hidden", "single_click", "tc_keys", "tc_confirm_ops", "tc_arrows_unmark", "this_pc_opens_home", "type_to_filter", "type_to_search"]),
     (Sub::FilesDelete, &["confirm_delete", "delete_to_bin", "fast_recycle", "fix_name_characters", "rename_new_item", "rename_several_in_place", "warn_extension_change"]),
     (Sub::FilesCopy, &["copy_disk_kinds", "copy_speed_limit", "copy_verify", "fast_file_ops", "plain_drag", "spring_folders", "wsl_drop_zone"]),
-    (Sub::FilesArchives, &["archive_remember_passwords", "archives_open_in", "browse_archives", "convert_defaults", "extract_taken", "open_after_extract", "quick_compress", "quick_extract"]),
+    (Sub::FilesArchives, &["archive_remember_passwords", "archive_remember_window", "archives_open_in", "browse_archives", "convert_defaults", "extract_taken", "open_after_extract", "quick_compress", "quick_extract"]),
     (Sub::FilesSizes, &["calculate_folder_sizes", "duplicates_min_mb", "folder_size_on_disk", "folder_sizes_everything", "folder_sizes_on_network"]),
     (Sub::FilesPreview, &["preview_details", "preview_folder_size_on_request", "preview_height", "preview_open", "preview_picture_height", "preview_position", "preview_width"]),
     (Sub::Tags, &[]),
@@ -322,6 +322,8 @@ mod tests {
         let old = Settings::parse_lenient_pub("media_layouts = true\n[video_layout]\nview = \"cards\"\n").unwrap();
         assert_eq!(old.video_layout.view, Some(DefaultView::Cards));
         assert_eq!(old.picture_layout, MediaLayout::default());
+        assert_eq!(old.archive_layout, MediaLayout::default());
+        s.archive_layout = MediaLayout { view: Some(DefaultView::Details), row_size: Some(3), grid_size: Some(1) };
         s.picture_layout = MediaLayout { view: Some(DefaultView::Grid), row_size: Some(2), grid_size: Some(5) };
         let mut loaded = Settings::parse_lenient_pub(&toml::to_string(&s).unwrap()).unwrap();
         assert!(loaded.media_layouts);
@@ -329,11 +331,13 @@ mod tests {
         assert_eq!(loaded.music_layout, s.music_layout);
         assert_eq!(loaded.video_layout, s.video_layout);
         assert_eq!(loaded.picture_layout, s.picture_layout);
+        assert_eq!(loaded.archive_layout, s.archive_layout);
         reset_fields(&mut loaded, Sub::FilesLayout);
         assert!(!loaded.media_layouts);
         assert_eq!(loaded.music_layout, MediaLayout::default());
         assert_eq!(loaded.video_layout, MediaLayout::default());
         assert_eq!(loaded.picture_layout, MediaLayout::default());
+        assert_eq!(loaded.archive_layout, MediaLayout::default());
     }
 
     /// Every field is accounted for exactly as named: on a page, kept always, kept private, or reset-all only. A new field of
@@ -406,5 +410,29 @@ mod tests {
         let before = s.clone();
         reset_fields(&mut s, Sub::Tags);
         assert_eq!(toml::Table::try_from(&s).unwrap(), toml::Table::try_from(&before).unwrap());
+    }
+
+    #[test]
+    fn archive_window_memory_defaults_and_resets_without_clearing_placement() {
+        let old = Settings::parse_lenient_pub("archives_open_in = \"new_window\"\n").unwrap();
+        assert!(!old.archive_remember_window);
+        assert_eq!(old.archive_window, None);
+        assert_eq!(old.archive_window_display, None);
+
+        let mut s = old;
+        s.archive_remember_window = true;
+        s.archive_window = Some([120., 80., 960., 680., 1.]);
+        s.archive_window_display = Some(("disp-2".into(), [120., 80.]));
+
+        reset_fields(&mut s, Sub::FilesArchives);
+        assert!(!s.archive_remember_window, "archives page reset turns off the switch");
+        assert_eq!(s.archive_window, Some([120., 80., 960., 680., 1.]), "page reset keeps private archive placement");
+        assert_eq!(s.archive_window_display, Some(("disp-2".into(), [120., 80.])));
+
+        s.archive_remember_window = true;
+        reset_all_fields(&mut s);
+        assert!(!s.archive_remember_window, "reset-all turns off the switch");
+        assert_eq!(s.archive_window, Some([120., 80., 960., 680., 1.]), "reset-all keeps private archive placement");
+        assert_eq!(s.archive_window_display, Some(("disp-2".into(), [120., 80.])));
     }
 }

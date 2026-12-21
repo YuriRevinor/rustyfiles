@@ -896,6 +896,8 @@ pub enum FolderEvent {
     /// Dual pane: show an archive in the second pane, splitting the tab for it when it has one pane (discussion 3003).
     OpenArchiveInOtherPane(Location),
     OpenInNewWindow(Location),
+    /// Open an archive in its own window via `ArchiveOpen::NewWindow` (may use separate placement memory).
+    OpenArchiveInNewWindow(Location),
     /// Space toggles the user's chosen previewer for the focused item.
     QuickLook,
     /// Esc closes the DirectLook window even when Space belongs to QuickLook (issue 1929).
@@ -4194,7 +4196,9 @@ impl FolderView {
             .spawn(move || {
                 let tx2 = tx.clone();
                 let mut all: Vec<Entry> = Vec::new();
-                let r = match crate::archive_view::split(&path) {
+                let archive_path = crate::archive_view::split(&path);
+                let in_archive = archive_path.is_some();
+                let r = match archive_path {
                     // inside an archive: list its entries like a folder
                     // a protected archive asks for its password first (zip lists without one,
                     // but every open/copy would fail later)
@@ -4250,7 +4254,7 @@ impl FolderView {
                     r => r,
                 };
                 if classify && r.is_ok() && !cancel.load(Ordering::Relaxed) {
-                    if let Some(kind) = media_kind(&path, &all) {
+                    if let Some(kind) = media_kind(&path, &all, in_archive) {
                         let _ = tx.unbounded_send(Msg::MediaLayout(kind));
                     }
                 }
@@ -5260,6 +5264,7 @@ struct PendingLayout {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MediaKind {
+    Archive,
     Music,
     Video,
     Picture,
@@ -5274,6 +5279,15 @@ impl PendingLayout {
             MediaKind::Music => s.music_layout,
             MediaKind::Video => s.video_layout,
             MediaKind::Picture => s.picture_layout,
+            MediaKind::Archive => {
+                // Every level of an archive keeps the same default, even under Pictures or Videos.
+                use crate::settings::{DefaultView, MediaLayout};
+                let view = match s.archive_layout.view.unwrap_or(s.default_view) {
+                    DefaultView::Adaptive => DefaultView::Details,
+                    view => view,
+                };
+                MediaLayout { view: Some(view), ..s.archive_layout }
+            }
         };
         // A size alone still lets the general adaptive view choose between details and tiles.
         self.adaptive &= layout.view.is_none();
@@ -5282,7 +5296,10 @@ impl PendingLayout {
 }
 
 // Only the listing worker asks Windows for the roots. A redirected library can be on a slow share.
-fn media_kind(path: &Path, entries: &[Entry]) -> Option<MediaKind> {
+fn media_kind(path: &Path, entries: &[Entry], in_archive: bool) -> Option<MediaKind> {
+    if in_archive {
+        return Some(MediaKind::Archive);
+    }
     use rf_win::known::KnownFolder;
     static ROOTS: std::sync::OnceLock<Vec<(PathBuf, MediaKind)>> = std::sync::OnceLock::new();
     let roots = ROOTS.get_or_init(|| {
@@ -9106,7 +9123,7 @@ impl FolderView {
         // an archive goes where the setting says (its own tab or window, the other pane, or here as a folder)
         let archive_to = archive_destination(cx.global::<crate::settings::Settings>().archives_open_in, e.is_dir());
         if browse && archive_to == crate::settings::ArchiveOpen::NewWindow {
-            cx.emit(FolderEvent::OpenInNewWindow(Location::Path(path)));
+            cx.emit(FolderEvent::OpenArchiveInNewWindow(Location::Path(path)));
         } else if browse && archive_to == crate::settings::ArchiveOpen::NewTab {
             cx.emit(FolderEvent::OpenInNewTab(Location::Path(path)));
         } else if browse && archive_to == crate::settings::ArchiveOpen::OtherPane {
@@ -14633,6 +14650,33 @@ mod known_kind_tests {
         assert_eq!(classify(r"D:\other", &[file("a.mp4"), file("b.mkv"), file("c.txt")]), Some(Video));
         assert_eq!(classify(r"D:\other", &[file("a.mp3"), file("b.mp4")]), None);
         assert_eq!(classify(r"D:\other", &[file("a.mp4"), file("b.jpg")]), None);
+    }
+
+    #[test]
+    fn archive_layout_precedes_media_at_every_level_and_inherits_only_fixed_views() {
+        use super::{MediaKind::Archive, PendingLayout, media_kind};
+        use crate::settings::{DefaultView, MediaLayout, Settings};
+        use rf_core::{Entry, EntryKind};
+        let photos = vec![Entry::new("photo.jpg", EntryKind::File, 0, 0, 0, 0); 5];
+        for path in [r"C:\Pictures\a.zip", r"C:\Pictures\a.zip\one\two", r"C:\Pictures\a.zip\b.7z\three"] {
+            assert_eq!(media_kind(std::path::Path::new(path), &photos, true), Some(Archive));
+        }
+        let mut s = Settings::default();
+        let mut pending = PendingLayout { adaptive: true, media: true };
+        assert_eq!(pending.media_override(Archive, &s), None);
+        s.media_layouts = true;
+        assert_eq!(PendingLayout::default().media_override(Archive, &s), None);
+        assert_eq!(pending.media_override(Archive, &s).unwrap().view, Some(DefaultView::Details));
+        assert!(!pending.adaptive);
+        s.default_view = DefaultView::List;
+        s.archive_layout.grid_size = Some(4);
+        let inherited = pending.media_override(Archive, &s).unwrap();
+        assert_eq!(inherited.view, Some(DefaultView::List));
+        assert_eq!(inherited.grid_size, Some(4));
+        s.archive_layout = MediaLayout { view: Some(DefaultView::Cards), row_size: Some(1), grid_size: Some(3) };
+        assert_eq!(pending.media_override(Archive, &s), Some(s.archive_layout));
+        s.sync_layout = true;
+        assert_eq!(pending.media_override(Archive, &s), None);
     }
 
     #[test]
