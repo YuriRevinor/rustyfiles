@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 use crate::fileops::Transfer;
 
+pub mod bandizip;
+
 pub(crate) struct Pidl(pub(crate) *mut ITEMIDLIST);
 impl Drop for Pidl {
     fn drop(&mut self) {

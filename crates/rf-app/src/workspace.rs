@@ -10566,6 +10566,11 @@ fn crumb_width(text_width: f32) -> f32 {
 }
 
 pub(crate) fn drop_files(paths: &ExternalPaths, dest: PathBuf, cx: &mut App) {
+    #[cfg(windows)]
+    if paths.paths().is_empty() {
+        rf_win::dnd::bandizip::finish_drop(&dest);
+        return;
+    }
     drop_files_then(paths, dest, cx, |_| {});
 }
 
