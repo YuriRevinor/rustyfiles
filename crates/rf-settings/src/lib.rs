@@ -99,6 +99,14 @@ pub enum DefaultView {
     Adaptive,
 }
 
+/// Missing values follow the general defaults, including later changes to them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaLayout {
+    pub view: Option<DefaultView>,
+    pub row_size: Option<u8>,
+    pub grid_size: Option<u8>,
+}
+
 /// Checking copies after they are written (our engine).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -1171,6 +1179,9 @@ pub struct Settings {
     /// UI language (`system` follows the Windows UI language).
     pub language: Lang,
     pub default_view: DefaultView,
+    pub media_layouts: bool,
+    pub music_layout: MediaLayout,
+    pub video_layout: MediaLayout,
     /// The size a folder without a layout of its own opens at (Discussion 730): the row size of Details and List, and the tile size
     /// of the grid, as indexes of their size steps (0 the smallest, 4 the largest).
     pub default_row_size: u8,
@@ -2423,6 +2434,9 @@ impl Default for Settings {
             theme: ThemePref::System,
             language: Lang::System,
             default_view: DefaultView::Adaptive,
+            media_layouts: false,
+            music_layout: MediaLayout::default(),
+            video_layout: MediaLayout::default(),
             default_row_size: 1,
             default_grid_size: 2,
             show_hidden: false,
