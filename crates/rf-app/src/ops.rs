@@ -1241,7 +1241,11 @@ impl FolderView {
         } else {
             let inp = cx.new(|cx| InputState::new(window, cx).default_value(name));
             let sub = cx.subscribe_in(&inp, window, |this, state, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => crate::rtl::keep_edit_isolate(state, window, cx),
+                InputEvent::Change => {
+                    crate::rtl::keep_edit_isolate(state, window, cx);
+                    // the List column of the item follows the typed name (issue 4639), so the list draws again
+                    cx.notify();
+                }
                 InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
                 // (not while the box's own right-click menu has the keyboard: text_menu.rs, as in multi_rename.rs)
                 InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.commit_rename(window, cx),

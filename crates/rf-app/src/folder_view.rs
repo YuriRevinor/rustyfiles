@@ -6118,7 +6118,9 @@ impl FolderView {
             window.request_animation_frame();
         }
         let ext = ExtDisplay::from_settings(cx.global::<crate::settings::Settings>());
-        let widths = self.list_column_widths(rows, ext, list_chrome(cx), window);
+        // the name being typed while an item is renamed: its column follows it (issue 4639)
+        let renaming = self.renaming.as_ref().map(|(ei, inp)| (*ei, crate::rtl::strip_edit_marks(&inp.value(cx))));
+        let widths = self.list_column_widths(rows, ext, list_chrome(cx), renaming, window);
         let mut x = LIST_PAD_LEFT;
         self.list_cols = widths
             .iter()
@@ -6204,11 +6206,12 @@ impl FolderView {
     /// within limits, as Explorer's List is (issue 170: "each column could size to its contents"). A folder of more than
     /// `LIST_MEASURE_MOST` items has columns of one width: measuring every name would hold the window up. The widths are kept for
     /// the same names in the same order, rows per column, extension setting and text size.
-    fn list_column_widths(&mut self, rows: usize, ext: ExtDisplay, chrome: f32, window: &mut Window) -> Vec<f32> {
+    fn list_column_widths(&mut self, rows: usize, ext: ExtDisplay, chrome: f32, renaming: Option<(u32, String)>, window: &mut Window) -> Vec<f32> {
         let count = self.visible.len();
         let cols = count.div_ceil(rows.max(1));
         if count > LIST_MEASURE_MOST {
-            return vec![f32::from(self.grid_tile_w()); cols];
+            let widths = vec![f32::from(self.grid_tile_w()); cols];
+            return self.widen_for_rename(widths, rows, chrome, renaming, window);
         }
         let font_px = crate::settings::list_text_px(window);
         let key = {
@@ -6221,7 +6224,8 @@ impl FolderView {
         if let Some((k, w)) = &self.list_widths
             && *k == key
         {
-            return w.clone();
+            let widths = w.clone();
+            return self.widen_for_rename(widths, rows, chrome, renaming, window);
         }
         let style = window.text_style();
         let mut widths = Vec::with_capacity(cols);
@@ -6237,6 +6241,22 @@ impl FolderView {
             widths.push((most + chrome).clamp(LIST_COL_MIN, LIST_COL_MAX));
         }
         self.list_widths = Some((key, widths.clone()));
+        self.widen_for_rename(widths, rows, chrome, renaming, window)
+    }
+
+    /// The column of the item being renamed grows to hold the name being typed, and the columns after it move over
+    /// (issue 4639: a short name kept its narrow column, so a longer new name scrolled out of the box while typing).
+    /// Only that column is measured again: the kept widths above stay the names on disk, so a keystroke does not
+    /// measure the whole folder. The column never shrinks under the width its names gave it.
+    fn widen_for_rename(&self, mut widths: Vec<f32>, rows: usize, chrome: f32, renaming: Option<(u32, String)>, window: &mut Window) -> Vec<f32> {
+        let Some((ei, typed)) = renaming else { return widths };
+        let Some(vi) = self.visible.iter().position(|&i| i == ei) else { return widths };
+        let font_px = crate::settings::list_text_px(window);
+        let style = window.text_style();
+        let w = window.text_system().layout_line(&typed, font_px, &[style.to_run(typed.len())], None).width;
+        if let Some(col) = widths.get_mut(vi / rows.max(1)) {
+            *col = rename_column_width(*col, f32::from(w), chrome);
+        }
         widths
     }
 
@@ -13101,6 +13121,11 @@ const LIST_MEASURE_MOST: usize = 4000;
 fn list_chrome(cx: &App) -> f32 {
     LIST_CELL_CHROME + if cx.global::<crate::settings::Settings>().show_checkboxes { 16. + 8. } else { 0. }
 }
+/// How wide the column of an item being renamed stands: its own width, or the typed name with what a cell adds to
+/// it, within the column limits every other column keeps (issue 4639).
+fn rename_column_width(base: f32, typed: f32, chrome: f32) -> f32 {
+    base.max((typed + chrome).clamp(LIST_COL_MIN, LIST_COL_MAX))
+}
 /// The List's item widths at the Size slider's stops (the second, 240, is the width it always had); the stop after the last is "as
 /// wide as the longest name" (issue 797).
 const LIST_WIDTHS: [f32; 4] = [180., 240., 320., 420.];
@@ -14137,6 +14162,23 @@ mod row_press_tests {
         }
         // (a tile has empty space around it: a press on the tile always takes the item)
         assert_eq!(row_press_band(ViewMode::Grid, false, false, true, true), None);
+    }
+}
+
+#[cfg(test)]
+mod rename_column_tests {
+    use super::{LIST_COL_MAX, LIST_COL_MIN, rename_column_width};
+
+    /// Issue 4639: renaming a short name in the List kept the narrow column, so the longer new name was cut off.
+    #[test]
+    fn the_rename_column_grows_with_the_typed_name() {
+        let chrome = 56.;
+        // a short name in the narrowest column: typing past it widens the column to the typed name
+        assert_eq!(rename_column_width(LIST_COL_MIN, 200., chrome), 256.);
+        // a typed name that still fits leaves the column as its names made it
+        assert_eq!(rename_column_width(300., 100., chrome), 300.);
+        // and the widest a column stands is still the limit, however long the typed name gets
+        assert_eq!(rename_column_width(LIST_COL_MIN, 900., chrome), LIST_COL_MAX);
     }
 }
 
