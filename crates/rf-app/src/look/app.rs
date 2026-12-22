@@ -9,7 +9,7 @@ use gpui_kit::*;
 
 use super::config::LookSettings;
 use super::ipc::{Msg, ToApp, app_name};
-use super::{LookManager, ShowOpts};
+use super::{LookManager, ShowOpts, ToggleAction};
 
 /// Açılış argümanları: `--msg <ileti>` (rustyfiles), `--look <yol> [top,pin]` (komut satırı),
 /// `--background` (Windows'la başlama, ön ısıtma).
@@ -130,14 +130,13 @@ fn sync_tray(cx: &App) {
 fn handle(msg: Msg, cx: &mut App) {
     match msg {
         Msg::Show(p, o) => LookManager::show(p, o, cx),
-        Msg::Toggle(p) => {
-            if LookManager::is_visible(cx) {
-                LookManager::close(cx);
-            } else {
+        Msg::Toggle(p) => match LookManager::toggle_action_for(cx) {
+            ToggleAction::Close => LookManager::close(cx),
+            ToggleAction::Open | ToggleAction::Raise => {
                 super::system::app_source(cx);
                 super::system::show_filtered(p, ShowOpts::default(), cx);
             }
-        }
+        },
         Msg::Follow(p) => {
             if LookManager::is_visible(cx) {
                 LookManager::switch(p, cx);

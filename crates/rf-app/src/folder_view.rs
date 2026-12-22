@@ -6467,6 +6467,14 @@ impl FolderView {
     }
 
     fn render_grid_rows(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        // Like Details, answer uniform_list's height probes without building every tile in row zero.
+        // Before asking for visible rows GPUI records the current padded viewport, even on resize.
+        if range == (0..1) && !self.grid_grouped() && self.visible.len() > self.grid_cols.max(1) {
+            let height = self.grid_row_h();
+            if self.scroll.0.borrow().last_item_size.is_some_and(|s| s.item.height >= height * 2.) {
+                return vec![div().w_full().h(height).into_any_element()];
+            }
+        }
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
         let alternating = cx.global::<crate::settings::Settings>().alternating_rows;
         let p = Palette::for_window(window);
@@ -7650,9 +7658,7 @@ impl FolderView {
         }
         let d = ev.position - press.origin;
         if let Some(add) = press.band.filter(|_| d.x.abs() + d.y.abs() > px(4.)) {
-            // (a folder that could not be opened shows a message, not a list: there is nothing to select, and the list's place is
-            // not laid out, so the box was drawn off to one side, issue 766)
-            if self.error.is_some() {
+            if !can_marquee(self.error.is_some(), self.visible.len()) {
                 self.drag_origin = None;
                 return;
             }
@@ -7683,7 +7689,7 @@ impl FolderView {
     }
 
     fn begin_marquee(&mut self, ev: &MouseDownEvent) {
-        if self.error.is_some() {
+        if !can_marquee(self.error.is_some(), self.visible.len()) {
             return;
         }
         let p = self.content_point(ev.position);
@@ -8809,6 +8815,12 @@ impl FolderView {
         if s != serial || r.open.is_some() || !cx.has_active_drag() || r.seen.is_none_or(|t| t.elapsed() > cr::QUIET) {
             return;
         }
+        // Issue 4576: do not pop up the convert ring over a folder or program drop target where a
+        // drop or spring-open is intended; clear `rest` so moving slightly onto empty space can arm again.
+        if r.target_blocks_open(Instant::now()) {
+            r.rest = None;
+            return;
+        }
         let Some((paths, true)) = r.paths.clone() else { return };
         let mut targets = cr::targets_of(crate::ctx_menu::convert_rows(&paths).unwrap_or_default());
         targets.truncate(cr::MAX_TARGETS);
@@ -9742,7 +9754,14 @@ impl FolderView {
     /// The Details columns shown here: the folder's own when it was given some in it (Settings › Layout › the same layout in all
     /// folders off; issue 755), else those of Settings.
     pub(crate) fn col_prefs<'a>(&'a self, cx: &'a App) -> &'a crate::settings::ColumnPrefs {
-        self.own_cols.as_ref().unwrap_or(&cx.global::<crate::settings::Settings>().columns)
+        let s = cx.global::<crate::settings::Settings>();
+        // with one layout everywhere a tab that was open before that was switched on still held its folder's own columns: a column
+        // moved there changed Settings' layout, which this tab never drew (Discord, 2026-12-21: "with multiple tabs open it doesn't
+        // follow")
+        if s.sync_layout {
+            return &s.columns;
+        }
+        self.own_cols.as_ref().unwrap_or(&s.columns)
     }
 
     /// Settings changed which columns are on. A folder that only resized its columns follows it at once (issue 4053).
@@ -10521,6 +10540,12 @@ impl FolderView {
 
     fn render_details(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let count = self.visible.len();
+        // A refresh or filter can remove the list in the middle of a drag.
+        if !can_marquee(self.error.is_some(), count) {
+            self.marquee = None;
+            self.drag_origin = None;
+            self.marquee_over = 0.;
+        }
         let list_rows_before = std::mem::take(&mut self.list_rows);
         // (every group folded leaves no item but the groups' headers: that is not an empty folder)
         let shown = count.max(self.rows.len());
@@ -12878,6 +12903,12 @@ pub(crate) fn row_name(e: &Entry, ext: ExtDisplay, renamed: Option<&(Arc<str>, A
     }
 }
 
+/// An error (issue 766), empty folder or empty filter shows a message instead
+/// of the list. The scroll handle still has the previous list's bounds.
+fn can_marquee(error: bool, visible: usize) -> bool {
+    !error && visible > 0
+}
+
 /// Where a selection box reaches for a pointer at `pos`: the point itself inside the list's `area` (left, top, right, bottom), the
 /// nearest point of the area beyond it; and how far the pointer is past the top (negative) or the bottom (positive) edge.
 fn marquee_reach(pos: (f32, f32), area: (f32, f32, f32, f32)) -> ((f32, f32), f32) {
@@ -14491,7 +14522,15 @@ mod insert_key_tests {
 
 #[cfg(test)]
 mod marquee_tests {
-    use super::{marquee_reach, marquee_scroll_speed};
+    use super::{can_marquee, marquee_reach, marquee_scroll_speed};
+
+    #[test]
+    fn an_empty_or_failed_listing_has_no_selection_box() {
+        assert!(!can_marquee(false, 0));
+        assert!(!can_marquee(true, 0));
+        assert!(!can_marquee(true, 3));
+        assert!(can_marquee(false, 1));
+    }
 
     const AREA: (f32, f32, f32, f32) = (240., 130., 1000., 650.);
 
@@ -15053,10 +15092,15 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
     }
     let (color, border) = (p.selection, p.accent);
     let hover_target = target.clone();
+    let slot = spring.as_ref().map(|v| crate::spring_load::Slot::List(v.entity_id()));
     row.drag_over::<ExternalPaths>(move |s, paths, _, cx| {
         if valid_item_drop(paths.paths(), &hover_target, is_dir) {
-            s.bg(crate::spring_load::cue(&hover_target, color, border, cx)).border_1().border_color(border)
-        } else if is_dir && let Some(bg) = crate::spring_load::active_cue(&hover_target, border, cx) {
+            let bg = match slot {
+                Some(slot) => crate::spring_load::cue(slot, &hover_target, color, border, cx),
+                None => color,
+            };
+            s.bg(bg).border_1().border_color(border)
+        } else if is_dir && let Some(slot) = slot && let Some(bg) = crate::spring_load::active_cue(slot, &hover_target, border, cx) {
             s.bg(bg).border_1().border_color(border)
         } else {
             s
@@ -15073,7 +15117,7 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
                         let _ = view.update(cx, |v, cx| v.navigate(Location::Path(dir.clone()), cx));
                     }
                 };
-                crate::spring_load::hover(&target, ev, inside, window, cx, &open);
+                crate::spring_load::hover(crate::spring_load::Slot::List(view.entity_id()), &target, ev, inside, window, cx, &open);
             }
             if !inside {
                 return;
@@ -15082,6 +15126,14 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
                 show_drop_effect(ev.drag(cx).paths(), &target);
             } else {
                 gpui_platform_windows::dnd_hint::set(gpui_platform_windows::dnd_hint::COPY);
+            }
+            if let Some(view) = &spring {
+                let paths = ev.drag(cx).paths();
+                if valid_item_drop(paths, &target, is_dir)
+                    || (is_dir && crate::spring_load::can_open(paths, &target))
+                {
+                    let _ = view.update(cx, |v, _| v.ring.note_target(Instant::now()));
+                }
             }
         }
     })

@@ -165,6 +165,22 @@ fn tab_bar_snap_hit(cursor: (i32, i32), win_rect: [i32; 4], scale: f32, already_
     }
 }
 
+/// Whether `cursor` (device px) is over the column of tabs, `column_w` logical px wide, down the left of a window that draws its
+/// tabs there (issue 1790): such a window has no tabs along its top, so a tab dragged from another window snaps in over the column
+/// (issue 4285; before, only its top band took the tab).
+/// `already_snapped` adds hysteresis as [`tab_bar_snap_hit`] does: 16 px around, and 20 px more into the window, as the strip's
+/// band reaches 20 px further down, so the tab tears back out once the pointer is over the file list.
+fn tab_column_snap_hit(cursor: (i32, i32), win_rect: [i32; 4], scale: f32, column_w: f32, already_snapped: bool) -> bool {
+    let right = win_rect[0] + (column_w * scale).round() as i32;
+    if already_snapped {
+        let pad = (16.0 * scale).round() as i32;
+        let pad_in = (20.0 * scale).round() as i32;
+        cursor.0 >= win_rect[0] - pad && cursor.0 < right + pad_in && cursor.1 >= win_rect[1] - pad && cursor.1 < win_rect[3] + pad
+    } else {
+        cursor.0 >= win_rect[0] && cursor.0 < right && cursor.1 >= win_rect[1] && cursor.1 < win_rect[3]
+    }
+}
+
 /// Target tab index inside a window's tab bar using its actual rendered tab widths.
 /// When `current_ix` is `Some(cur)`, only swaps with an adjacent neighbor once the cursor crosses that neighbor's midpoint (no oscillation).
 fn tab_snap_slot_from_widths(rel_x_logical: f32, widths: &[f32], current_ix: Option<usize>, pinned_count: usize, scroll_x: f32) -> usize {
@@ -197,17 +213,48 @@ fn tab_snap_slot_from_widths(rel_x_logical: f32, widths: &[f32], current_ix: Opt
     widths.len()
 }
 
-fn reorder_snapped_tab(snap: &mut SnappedTab, cursor_x: i32, cx: &mut App) {
+/// [`tab_snap_slot_from_widths`] for a window that draws its tabs in the column at its left (issues 1790, 4285), from the pointer's height
+/// in that window. `tab_widths` is only written by the strip at the top, so it is empty or stale there, and every row of the column
+/// is `VTAB_ROW_H` high anyway: the rows are counted down from under the column's header and its "+" row, with the line that
+/// stands between the pinned tabs and the others (`render_vertical_tabs`). `scroll_y` is the list's scroll offset (zero or less).
+fn vtab_snap_slot(rel_y_logical: f32, header_h: f32, tab_count: usize, current_ix: Option<usize>, pinned_count: usize, scroll_y: f32) -> usize {
+    const GAP: f32 = 4.0;
+    if tab_count == 0 {
+        return pinned_count;
+    }
+    // the header, then the "+" row and its bottom margin, then the list
+    let list_top = header_h + VTAB_ROW_H + GAP + scroll_y;
+    // the line is 1 px with a 4 px margin above and below it, and takes one more gap in the list
+    let line = if pinned_count > 0 && pinned_count < tab_count { 1.0 + 4.0 + 4.0 + GAP } else { 0.0 };
+    let middle = |i: usize| list_top + i as f32 * (VTAB_ROW_H + GAP) + if i >= pinned_count { line } else { 0.0 } + VTAB_ROW_H * 0.5;
+    if let Some(cur) = current_ix {
+        let cur = cur.min(tab_count - 1);
+        if cur > pinned_count && rel_y_logical < middle(cur - 1) {
+            return cur - 1;
+        }
+        if cur + 1 < tab_count && rel_y_logical > middle(cur + 1) {
+            return cur + 1;
+        }
+        return cur;
+    }
+    (pinned_count..tab_count).find(|&i| rel_y_logical < middle(i)).unwrap_or(tab_count)
+}
+
+fn reorder_snapped_tab(snap: &mut SnappedTab, cursor: (i32, i32), cx: &mut App) {
     if !snap.added {
         return;
     }
     let Some(ws) = snap.ws.upgrade() else { return };
-    let rel_x = (cursor_x - snap.rect[0]) as f32 / snap.scale;
+    let rel_x = (cursor.0 - snap.rect[0]) as f32 / snap.scale;
+    let rel_y = (cursor.1 - snap.rect[1]) as f32 / snap.scale;
     let _ = snap.handle.update(cx, |_, w, cx| {
         ws.update(cx, |ws, cx| {
             let pinned = ws.tabs.iter().take_while(|t| t.pinned).count();
-            let scroll_x = f32::from(ws.tab_scroll.offset().x);
-            let slot = tab_snap_slot_from_widths(rel_x, &ws.tab_widths, Some(snap.tab_ix), pinned, scroll_x);
+            let scroll = ws.tab_scroll.offset();
+            let slot = match ws.tab_column_w(cx) {
+                Some(_) => vtab_snap_slot(rel_y, f32::from(theme::titlebar_h()), ws.tabs.len(), Some(snap.tab_ix), pinned, f32::from(scroll.y)),
+                None => tab_snap_slot_from_widths(rel_x, &ws.tab_widths, Some(snap.tab_ix), pinned, f32::from(scroll.x)),
+            };
             if slot != snap.tab_ix && snap.tab_ix < ws.tabs.len() && slot < ws.tabs.len() {
                 ws.move_tab(snap.tab_ix, slot, w, cx);
                 snap.tab_ix = slot;
@@ -456,11 +503,14 @@ fn show_tab_drag_popup(
                 // 1. Already snapped into another window's tab bar: reorder live or tear back out.
                 if let Some(mut snap) = cx.global_mut::<TabDragPopupHost>().snapped.take() {
                     if let Some(r) = snapped_rect
-                        && tab_bar_snap_hit(c, r, snap.scale, true)
-                        && snap.ws.upgrade().is_some()
+                        && let Some(t_ws) = snap.ws.upgrade()
+                        && match t_ws.read(cx).tab_column_w(cx) {
+                            Some(column_w) => tab_column_snap_hit(c, r, snap.scale, column_w, true),
+                            None => tab_bar_snap_hit(c, r, snap.scale, true),
+                        }
                     {
                         snap.rect = r;
-                        reorder_snapped_tab(&mut snap, c.0, cx);
+                        reorder_snapped_tab(&mut snap, c, cx);
                         let hwnd_keep = snap.hwnd;
                         cx.global_mut::<TabDragPopupHost>().snapped = Some(snap);
                         return (TabDragStep::Noop, hwnd_keep);
@@ -489,8 +539,14 @@ fn show_tab_drag_popup(
                         (t_hwnd == under).then_some((t_handle, t_ws, up, t_scale))
                     });
                     if let Some((t_handle, t_ws_weak, t_ws, t_scale)) = target {
-                        if tab_bar_snap_hit(c, r, t_scale, false) {
+                        let column_w = t_ws.read(cx).tab_column_w(cx);
+                        let over_tabs = match column_w {
+                            Some(w) => tab_column_snap_hit(c, r, t_scale, w, false),
+                            None => tab_bar_snap_hit(c, r, t_scale, false),
+                        };
+                        if over_tabs {
                             let rel_x = (c.0 - r[0]) as f32 / t_scale;
+                            let rel_y = (c.1 - r[1]) as f32 / t_scale;
                             let loc_clone = loc.clone();
                             let snap_info = t_handle
                                 .update(cx, |_, w, cx| {
@@ -498,8 +554,11 @@ fn show_tab_drag_popup(
                                         let prev_active = ws.active;
                                         let before = ws.tabs.len();
                                         let pinned_cnt = ws.tabs.iter().take_while(|t| t.pinned).count();
-                                        let scroll_x = f32::from(ws.tab_scroll.offset().x);
-                                        let want_slot = tab_snap_slot_from_widths(rel_x, &ws.tab_widths, None, pinned_cnt, scroll_x);
+                                        let scroll = ws.tab_scroll.offset();
+                                        let want_slot = match column_w {
+                                            Some(_) => vtab_snap_slot(rel_y, f32::from(theme::titlebar_h()), before, None, pinned_cnt, f32::from(scroll.y)),
+                                            None => tab_snap_slot_from_widths(rel_x, &ws.tab_widths, None, pinned_cnt, f32::from(scroll.x)),
+                                        };
                                         ws.open_tab(loc_clone, w, cx);
                                         // Snap in at full size: the new-tab grow-from-28px animation looks choppy while dragging across slots.
                                         ws.tab_anim = None;
@@ -596,7 +655,7 @@ impl Render for TabDrag {
                 if cx.global::<TabDragPopupHost>().snapped.is_some() && cx.global::<TabDragPopupHost>().last_cursor != Some(c) {
                     let mut snap = cx.global_mut::<TabDragPopupHost>().snapped.take();
                     if let Some(ref mut s) = snap {
-                        reorder_snapped_tab(s, c.0, cx);
+                        reorder_snapped_tab(s, c, cx);
                     }
                     let h = cx.global_mut::<TabDragPopupHost>();
                     h.snapped = snap;
@@ -4326,12 +4385,15 @@ impl Workspace {
         }
         let target = self.active_tab().read(cx).preview_target().map(|(p, e)| (p, e.size));
         match (open, target) {
-            (true, _) => return self.close_direct_look(cx),
-            (false, Some((path, size))) => {
+            (true, None) => return self.close_direct_look(cx),
+            (_, Some((path, size))) => {
                 *LOOK_FOLLOWED.lock().unwrap() = Some(path.clone());
-                // an item inside an archive is extracted first
+                // an item inside an archive is extracted first; DirectLook decides whether to
+                // close a visible preview or raise one buried behind this window / minimized (issue 4764)
                 crate::archive_view::look_send(path, size, false);
-                crate::folder_view::QUICK_LOOK_OPEN.store(true, Ordering::Relaxed);
+                if !open {
+                    crate::folder_view::QUICK_LOOK_OPEN.store(true, Ordering::Relaxed);
+                }
             }
             (false, None) => {}
         }
@@ -5943,6 +6005,15 @@ impl Workspace {
             )
     }
 
+    /// How wide the column of tabs stood in this window's last frame (issue 1790), or `None` when its tabs are on the strip at the
+    /// top: a tab dragged from another window snaps in where this window's tabs are (`show_tab_drag_popup`).
+    fn tab_column_w(&self, cx: &App) -> Option<f32> {
+        self.tabs_vertical.then(|| {
+            let s = cx.global::<crate::settings::Settings>();
+            vertical_tabs_layout(s.vertical_tabs_width, s.vertical_tabs_collapsed, self.viewport_w).0
+        })
+    }
+
     /// The tabs in a column down the left of the window (issue 1790, "vertical tabs"), as browsers' vertical tabs: a header with
     /// the tab search and the collapse button, the "+" that opens a tab, then the tabs, each a row of the column's width. Its
     /// edge is dragged to widen it; collapsed, it is a narrow strip of icons.
@@ -7310,7 +7381,10 @@ impl Workspace {
             .items_center()
             .when(explorer_look, |d| d.rounded(theme::RADIUS))
             .when(!explorer_look, |d| d.rounded_full())
-            .bg(if cx.global::<crate::settings::Settings>().accent_address_bar { theme::wash(p.content_bg, p.accent, theme::accent_wash_amount(p)) } else { p.content_bg })
+            .bg({
+                let base = p.address_bar_fill();
+                if cx.global::<crate::settings::Settings>().accent_address_bar { theme::wash(base, p.accent, theme::accent_wash_amount(p)) } else { base }
+            })
             .border_1()
             .border_color(if focused { p.accent } else { p.border })
             .relative()
@@ -8197,7 +8271,8 @@ impl Workspace {
                     .child(crate::rtl::display_text(&label))
                     .when_some(target.path().map(Path::to_path_buf), |d, dir| {
                         let (cue_dir, accent) = (dir.clone(), p.accent);
-                        d.drag_over::<ExternalPaths>(move |s, _, _, cx| s.bg(crate::spring_load::cue(&cue_dir, drop_bg, accent, cx)))
+                        let slot = crate::spring_load::Slot::Crumb(cx.entity().entity_id(), i);
+                        d.drag_over::<ExternalPaths>(move |s, _, _, cx| s.bg(crate::spring_load::cue(slot, &cue_dir, drop_bg, accent, cx)))
                             .on_drag_move::<ExternalPaths>(crate::folder_view::drop_effect_over(dir.clone()))
                             // files held over a folder of the path open it, as a click does (#1728); the one shown is open already
                             .when(target != *loc, |d| {
@@ -8207,7 +8282,7 @@ impl Workspace {
                                     let open = move |window: &mut Window, cx: &mut App| {
                                         let _ = ws.update(cx, |ws, cx| ws.go_by_crumb(to.clone(), window, cx));
                                     };
-                                    crate::spring_load::hover(&spring_dir, ev, ev.bounds.contains(&ev.event.position), window, cx, &open);
+                                    crate::spring_load::hover(slot, &spring_dir, ev, ev.bounds.contains(&ev.event.position), window, cx, &open);
                                 })
                             })
                             .on_drop(move |paths: &ExternalPaths, _, cx| drop_files(paths, dir.clone(), cx))
@@ -8745,9 +8820,10 @@ impl Workspace {
                 let row = dir.clone();
                 let cue_dir = dir.clone();
                 let spring_dir = dir.clone();
+                let slot = crate::spring_load::Slot::Sidebar(cx.entity().entity_id(), kb_ix);
                 let is_open = self.active_tab().read(cx).location().path().is_some_and(|cur| crate::spring_load::same_path(cur, &dir));
                 // (at a pin's edge the row is not the drop's target: no highlight, the line says where the pin goes)
-                d.drag_over::<ExternalPaths>(move |s, _, _, cx| if insert_here.is_some() { s } else { s.bg(crate::spring_load::cue(&cue_dir, drop_bg, drop_border, cx)).border_1().border_color(drop_border) })
+                d.drag_over::<ExternalPaths>(move |s, _, _, cx| if insert_here.is_some() { s } else { s.bg(crate::spring_load::cue(slot, &cue_dir, drop_bg, drop_border, cx)).border_1().border_color(drop_border) })
                     .on_drag_move::<ExternalPaths>(crate::folder_view::drop_effect_over(dir.clone()))
                     // files held over a place (a pinned folder, a drive, a folder of the list of places) open it in the tab in front
                     .on_drag_move::<ExternalPaths>({
@@ -8760,7 +8836,7 @@ impl Workspace {
                                 }
                             };
                             let inside = ev.bounds.contains(&ev.event.position) && !is_open && insert_here.is_none();
-                            crate::spring_load::hover(&spring_dir, ev, inside, window, cx, &open);
+                            crate::spring_load::hover(slot, &spring_dir, ev, inside, window, cx, &open);
                         }
                     })
                     .when(pin_row, |d| {
@@ -8875,6 +8951,9 @@ impl Workspace {
         // Accessibility › Visual effects); otherwise the thin one that shows while scrolling, as Explorer's own and our list's (issue
         // 419: it stood there wide whatever that setting said). Not on the rail, which keeps no room for it.
         let classic_bar = explorer_look && !rail && sidebar_scrollable && rf_win::scrollbars::always_shown();
+        // the room at the right is the wide scrollbar's track: the thin one is drawn over the rows and needs none, and with room kept
+        // for it anyway the rows, their highlight and the drives' bars stopped 20 px short of the sidebar's edge (issue 4608)
+        let bar_room = if classic_bar { SIDEBAR_BAR_ROOM } else { 0. };
         let header = |t: &'static str| {
             if rail {
                 let d = div().mx_2().my(px(if extra_compact { 4. } else { 8. })).h(px(1.));
@@ -8913,7 +8992,7 @@ impl Workspace {
             .track_scroll(&sidebar_scroll)
             // (the rail keeps no room for the scrollbar: on a strip 56 px wide those 20 px and the 8 on the right put the icons, the
             // drives' letters and the dividers off its middle, as in the Open / Save dialog, which starts on the rail)
-            .when(explorer_look && !rail, |d| d.pl(px(2.)).pr_2().py_2().scrollbar_width(px(SIDEBAR_BAR_ROOM)))
+            .when(explorer_look && !rail, |d| d.pl(px(2.)).pr_2().py_2().scrollbar_width(px(bar_room)))
             .when(explorer_look && rail, |d| d.px(px(2.)).py_2())
             .when(!explorer_look, |d| d.px_2().py_1())
             .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
@@ -9623,7 +9702,7 @@ impl Workspace {
                 d.child(div().when(!explorer_look, |d| d.mx_2()).h(px(1.)).when(explorer_look, |d| d.flex_shrink_0()).bg(p.divider))
                     .child(
                         v_flex()
-                            .when(explorer_look && !rail, |d| d.pl(px(2.)).pr(px(8. + SIDEBAR_BAR_ROOM)))
+                            .when(explorer_look && !rail, |d| d.pl(px(2.)).pr(px(8. + bar_room)))
                             .when(explorer_look && rail, |d| d.px(px(2.)))
                             .when(!explorer_look, |d| d.px_2())
                             .py_1()
@@ -9637,7 +9716,7 @@ impl Workspace {
                     // the left, it stood 6 px right of them and ran past their right edge; on the rail, 2 px a side like the list there)
                     .child(
                         div()
-                            .when(explorer_look && !rail, |d| d.pl(px(2.)).pr(px(8. + SIDEBAR_BAR_ROOM)))
+                            .when(explorer_look && !rail, |d| d.pl(px(2.)).pr(px(8. + bar_room)))
                             .when(explorer_look && rail, |d| d.px(px(2.)))
                             .when(!explorer_look, |d| d.px_2())
                             .py_1()
@@ -13735,6 +13814,41 @@ mod picker_single_pane_tests {
         // another program's window, or none found: as before
         assert!(!tab_release_goes_elsewhere(false, foreign, own, &[other]));
         assert!(!tab_release_goes_elsewhere(false, 0, own, &[other]));
+    }
+
+    #[test]
+    fn a_tab_snaps_into_a_column_of_tabs_where_the_pointer_is_along_it() {
+        use super::{VTAB_ROW_H, tab_column_snap_hit, vtab_snap_slot};
+
+        let r = [100, 50, 900, 650];
+        // Entering: anywhere down a 200 px column; not right of it, and not the top band, which has no tabs in such a window.
+        assert!(tab_column_snap_hit((150, 600), r, 1.0, 200.0, false));
+        assert!(!tab_column_snap_hit((310, 100), r, 1.0, 200.0, false));
+        assert!(!tab_column_snap_hit((600, 60), r, 1.0, 200.0, false));
+        // Already snapped: kept 10 px into the file list, torn out at 30 px.
+        assert!(tab_column_snap_hit((310, 100), r, 1.0, 200.0, true));
+        assert!(!tab_column_snap_hit((330, 100), r, 1.0, 200.0, true));
+        // At 150 % the column is 300 device px wide.
+        assert!(tab_column_snap_hit((390, 100), r, 1.5, 200.0, false));
+
+        // A 40 px header and the "+" row (32 and a 4 px margin): the first row's middle is at 92, the next ones 36 px apart.
+        let mid = |i: f32| 40.0 + VTAB_ROW_H + 4.0 + i * (VTAB_ROW_H + 4.0) + VTAB_ROW_H / 2.0;
+        assert_eq!(vtab_snap_slot(80.0, 40.0, 4, None, 0, 0.0), 0);
+        assert_eq!(vtab_snap_slot(mid(1.0) + 1.0, 40.0, 4, None, 0, 0.0), 2);
+        assert_eq!(vtab_snap_slot(600.0, 40.0, 4, None, 0, 0.0), 4);
+        // Two pinned tabs: never before them, and the line after them moves the other rows 13 px down.
+        assert_eq!(vtab_snap_slot(80.0, 40.0, 4, None, 2, 0.0), 2);
+        assert_eq!(vtab_snap_slot(mid(2.0) + 12.0, 40.0, 4, None, 2, 0.0), 2);
+        assert_eq!(vtab_snap_slot(mid(2.0) + 14.0, 40.0, 4, None, 2, 0.0), 3);
+        // The list scrolled one row down: the same height is one row further.
+        assert_eq!(vtab_snap_slot(mid(1.0) + 1.0, 40.0, 4, None, 0, -36.0), 3);
+        // Snapped in at 1: it swaps only once the pointer passes a neighbour's middle, and never above the pinned tabs.
+        assert_eq!(vtab_snap_slot(mid(2.0) - 1.0, 40.0, 5, Some(1), 0, 0.0), 1);
+        assert_eq!(vtab_snap_slot(mid(2.0) + 1.0, 40.0, 5, Some(1), 0, 0.0), 2);
+        assert_eq!(vtab_snap_slot(mid(0.0) - 1.0, 40.0, 5, Some(1), 0, 0.0), 0);
+        assert_eq!(vtab_snap_slot(80.0, 40.0, 5, Some(2), 2, 0.0), 2);
+        // A window with no tabs yet takes it first.
+        assert_eq!(vtab_snap_slot(80.0, 40.0, 0, None, 0, 0.0), 0);
     }
 
     #[test]

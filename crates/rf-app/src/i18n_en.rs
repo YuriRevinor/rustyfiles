@@ -2471,6 +2471,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Uygulamayı başlat", "Start the app"),
     ("Dock'a sabitle", "Pin to the dock"),
     ("Alt+Tab'da fare kartı seçsin", "Alt+Tab: the mouse chooses a card"),
+    ("Alt+` diğer programlara kalsın", "Leave Alt+` to other programs"),
+    ("Açıkken Alt+` (Tab'ın üstündeki tuş) yalnızca öndeki uygulamanın pencerelerini gösteren değiştiriciyi açmaz: tuş öndeki programa ve diğer kısayollara gider. Alt+Tab değişmez.", "When on, Alt+` (the key above Tab) does not open the switcher with only the front app's windows: the key goes to the program in front and to other shortcuts. Alt+Tab is not changed."),
     ("Alt+Tab açıkken fareyle üzerine gelinen kart seçilir ve Alt bırakılınca o pencereye geçilir. Kapalıyken fare kartı yalnızca aydınlatır, seçim tuşlarda kalır.", "While Alt+Tab is open, the card under the pointer is selected and letting go of Alt goes to that window. Off, the mouse only lights a card and the selection stays with the keys."),
     ("Alt+Tab'da cam arka plan", "Alt+Tab: glass background"),
     ("Açıkken Alt+Tab paneli sıvı camla açılır. Kapalıyken panel düz ve opak bir zeminle açılır: cam da yok, saydamlık da yok.", "While on, the Alt+Tab panel opens on liquid glass. Off, it opens on a solid opaque panel instead: no glass and no transparency."),

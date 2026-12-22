@@ -7,7 +7,8 @@
 //!
 //! THE WINDOW IS BIGGER THAN THE GLASS (`layout::placements`): this view lays everything out in the whole window, from the margins the
 //! host gives it (`host::insets`), and for every frame tells the glass engine where the glass is and the system which parts of the
-//! window take the pointer (`host::set_middle_frame`): the glass and the icons that stand out of it, nothing else.
+//! window take the pointer (`host::set_middle_frame`): the glass, icons that stand out of it, and item-aligned strips from their marks
+//! to the window edge.
 //!
 //! THE SIZE. All the arithmetic here (the rest layout, the magnification, the picture, the boxes) is in dock units, the default size's
 //! logical px; only where something is drawn or measured on the window is a length multiplied by the dock's size factor (`k`), and the
@@ -195,9 +196,12 @@ pub struct MiddleIsland {
     /// away; `None` asks for a telling.
     min_told: Option<(i32, i32, i32, u32, bool, bool)>,
     /// The glass and the icons' boxes as they were drawn last (dock units, the window's coordinates): what a right click is told
-    /// "empty glass" or "an icon" by.
+    /// "empty glass" or "an icon" by, and where an edge click is routed.
     last_glass: [f32; 4],
     last_icons: Vec<super::empty::IconBox>,
+    /// Inward coordinate of the window edge the dock stands at (the item hit regions end here).
+    last_edge: f32,
+    edge_pressed_ix: Option<usize>,
     /// What the icons do after a click: the bounce of a start with its pulsing mark, the pulse of a window brought forward, the dip of a
     /// minimise, the shake of a failed start (`feedback.rs`).
     feedback: feedback::Feedback,
@@ -310,6 +314,8 @@ impl MiddleIsland {
             min_told: None,
             last_glass: [0.0; 4],
             last_icons: Vec::new(),
+            last_edge: 0.0,
+            edge_pressed_ix: None,
             feedback: feedback::Feedback::default(),
             feel_keys: Vec::new(),
             last_groups: Vec::new(),
@@ -714,15 +720,18 @@ impl MiddleIsland {
         self.frozen = self.bell_x.or(self.pointer_x).map(|x| (x, self.presence.value(now)));
     }
 
-    /// A left button went down at `at` (the window's logical px), the `clicks`-th press in a row: the second of a double click on the
-    /// empty glass shows the desktop (again: brings the windows back), as the dock's own menu says beside "Masaüstünü göster" - the
-    /// gesture lived only in the right island's strip, so this row's "Çift tık" promised something the middle island never did
-    /// (issue 1835). The icons stand still either way, so the magnified row is unchanged.
+    /// A left button went down at `at` (the window's logical px), either on the empty glass or on an item-aligned strip at the screen edge.
+    /// The second click on the empty glass shows the desktop; an edge strip is routed to its item. The icons stand still either way.
     fn pressed_at(&mut self, at: Point<Pixels>, clicks: usize, cx: &mut Context<Self>) {
+        let raw_at = at;
         let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
         let k = host::size_on(self.mon, cx);
         let point = (f32::from(at.x) / k, f32::from(at.y) / k);
-        if shows_desktop(clicks, self.last_glass, &self.last_icons, point) {
+        let edge_ix = super::empty::edge_owner(&self.last_icons, point, self.last_edge);
+        self.edge_pressed_ix = edge_ix;
+        if let Some(ix) = edge_ix {
+            self.item_pressed(ix, raw_at, cx);
+        } else if shows_desktop(clicks, self.last_glass, &self.last_icons, point) {
             // While HyperIsland has something (shown, or closed by the user), the double click on the island's empty glass is
             // HyperIsland's: it goes round what is there, closed included (user, 2026-12-13). With nothing there it shows the desktop,
             // as it always did (issue 1835).
@@ -741,15 +750,25 @@ impl MiddleIsland {
     fn released_at(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
         let k = host::size_on(self.mon, cx);
+        let point = (f32::from(at.x) / k, f32::from(at.y) / k);
+        let edge_release = super::empty::edge_owner(&self.last_icons, point, self.last_edge);
+        let edge_down = self.edge_pressed_ix.take().or_else(|| {
+            edge_release.filter(|ix| self.press_at.is_some_and(|(pressed_ix, _, _)| pressed_ix == *ix))
+        });
+        let edge_click = edge_down.filter(|ix| super::empty::item_at_edge(&self.last_icons, point, self.last_edge) == Some(*ix));
         let now = self.now_ms();
         if let Some(d) = self.drag.as_mut() {
             d.moved(f32::from(at.x) / k, f32::from(at.y) / k, self.last_glass, &self.last_slots, now);
         }
         self.released(cx);
+        if let Some(ix) = edge_click {
+            self.click(ix, cx);
+        }
     }
 
     fn released(&mut self, cx: &mut Context<Self>) {
         self.press_at = None;
+        self.edge_pressed_ix = None;
         if self.drag.is_some() {
             self.end_drag(true, cx);
         }
@@ -1711,6 +1730,7 @@ impl Render for MiddleIsland {
         self.last_slots.clone_from(&pic.items);
         // what a right click is judged by: the glass and the icons as they are drawn in this frame
         self.last_glass = pic.glass;
+        self.last_edge = vh;
         // (one list, reused: this runs on every frame of the magnification)
         self.last_icons.clear();
         if titles {
@@ -1773,7 +1793,8 @@ impl Render for MiddleIsland {
 
         // the glass and the part of the window that takes the pointer follow the frame (only what moved is sent on)
         let scale = env.unit();
-        let boxes: Vec<[f32; 4]> = pic.out_of_glass.iter().chain(&posed).map(|b| physical(plan::to_device(*b, scale))).collect();
+        let edge_boxes: Vec<[f32; 4]> = super::empty::edge_boxes(&self.last_icons, vh).iter().map(|b| physical(plan::to_device(*b, scale))).collect();
+        let boxes: Vec<[f32; 4]> = pic.out_of_glass.iter().chain(&posed).chain(&edge_boxes).map(|b| physical(plan::to_device(*b, scale))).collect();
         let mut glass_px = plan::to_device(pic.glass, scale);
         // (the glass's bottom edge, which does not move while the dock grows or shrinks)
         let bottom_px = (pic.glass[1] + pic.glass[3]) * scale;

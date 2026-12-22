@@ -706,7 +706,7 @@ impl PropsView {
                 })
                 .detach();
             }
-            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(Totals, [Option<bool>; 7])>();
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(Totals, [Option<bool>; 7], bool)>();
             std::thread::Builder::new()
                 .name("rf-props".into())
                 .spawn(move || {
@@ -714,6 +714,7 @@ impl PropsView {
                     let mut t = Totals::default();
                     let mut acc = [None; 7];
                     let mut first_file = true;
+                    let mut blocked = false;
                     for (i, p) in paths.iter().enumerate() {
                         if cancel.load(Ordering::Relaxed) {
                             return;
@@ -740,21 +741,25 @@ impl PropsView {
                                 _ => Some(None),
                             };
                             first_file = false;
+                            if !blocked && rf_win::fileinfo::zone_blocked(p) {
+                                blocked = true;
+                            }
                         }
-                        let _ = tx.unbounded_send((t.clone(), acc));
+                        let _ = tx.unbounded_send((t.clone(), acc, blocked));
                     }
                     t.done = true;
-                    let _ = tx.unbounded_send((t, acc));
+                    let _ = tx.unbounded_send((t, acc, blocked));
                 })
                 .ok();
             cx.spawn(async move |this, cx| {
                 use futures::StreamExt;
                 let mut first = true;
-                while let Some((t, acc)) = rx.next().await {
+                while let Some((t, acc, blocked)) = rx.next().await {
                     let done = t.done;
                     let ok = this
                         .update(cx, |v, cx| {
                             v.totals = Some(t);
+                            v.blocked = blocked;
                             if first || done {
                                 v.attrs = attrs_from(acc);
                             }
@@ -974,7 +979,11 @@ impl PropsView {
                 }
             }
             if unblock {
-                rf_win::fileinfo::unblock(&paths[0]).map_err(|e| named(&paths[0], &e))?;
+                for p in &paths {
+                    if !p.is_dir() {
+                        rf_win::fileinfo::unblock(p).map_err(|e| named(p, &e))?;
+                    }
+                }
             }
             for p in &paths {
                 let tree = recurse && p.is_dir();
