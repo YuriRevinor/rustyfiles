@@ -168,6 +168,12 @@ pub struct BgCtx {
     pub icons_forced_hidden: bool,
     /// A wallpaper slideshow is running: "Next desktop background" is offered, as in Windows' own menu (issue 206).
     pub slideshow: bool,
+    /// Settings › Context menu turned "Refresh" off.
+    pub hide_refresh: bool,
+    /// The same for its "Sort" switch (issue 5203).
+    pub hide_sort: bool,
+    /// Settings › Context menu turned "Open in terminal" off.
+    pub hide_terminal: bool,
 }
 
 /// The top level of the empty desktop's menu: Windows 11's own, in its order (Görünüm, Sıralama ölçütü, Yenile | Yeni | Görüntü
@@ -219,7 +225,14 @@ pub enum BgCmd {
 /// "more options".
 pub fn background_menu(ctx: &BgCtx) -> Vec<Row<BgCmd>> {
     use BgCmd::*;
-    let view = vec![Row::Cmd(View, true), Row::Cmd(SortBy, true), Row::Cmd(Refresh, true)];
+    let mut view = vec![Row::Cmd(View, true)];
+    if !ctx.hide_sort {
+        view.push(Row::Cmd(SortBy, true));
+    }
+    // (the menu's own switches reach the empty desktop too)
+    if !ctx.hide_refresh {
+        view.push(Row::Cmd(Refresh, true));
+    }
     let mut ours = Vec::new();
     if paste_enabled(ctx) {
         ours.push(Row::Cmd(Paste, true));
@@ -240,7 +253,7 @@ pub fn background_menu(ctx: &BgCtx) -> Vec<Row<BgCmd>> {
         pages.push(Row::Cmd(NextBackground, true));
     }
     pages.extend([Row::Cmd(DisplaySettings, true), Row::Cmd(Personalize, true)]);
-    let terminal: Vec<Row<BgCmd>> = if ctx.has_folder { vec![Row::Cmd(OpenTerminal, true)] } else { Vec::new() };
+    let terminal: Vec<Row<BgCmd>> = if ctx.has_folder && !ctx.hide_terminal { vec![Row::Cmd(OpenTerminal, true)] } else { Vec::new() };
     join(vec![view, ours, make, pages, terminal, vec![Row::More]])
 }
 
@@ -600,8 +613,20 @@ mod tests {
         }
     }
 
+    /// Issue 5203: the menus' "Sort" switch takes the row out here too, and nothing else with it.
+    #[test]
+    fn the_sort_switch_takes_only_sort_out() {
+        let menu = |hide_sort: bool| bg_cmds(&background_menu(&BgCtx { has_folder: true, hide_sort, ..Default::default() }));
+        let mut all = menu(false);
+        assert!(all.iter().any(|(c, _)| *c == BgCmd::SortBy));
+        all.retain(|(c, _)| *c != BgCmd::SortBy);
+        assert_eq!(menu(true), all);
+    }
+
     #[test]
     fn open_in_rustyfiles_is_the_first_of_more_options_and_only_with_a_folder() {
+        let off = bg_cmds(&background_menu(&BgCtx { has_folder: true, hide_refresh: true, hide_terminal: true, ..Default::default() }));
+        assert!(!off.iter().any(|(c, _)| matches!(c, BgCmd::Refresh | BgCmd::OpenTerminal)));
         let with = BgCtx { has_folder: true, ..Default::default() };
         let without = BgCtx { has_folder: false, ..Default::default() };
         assert_eq!(more_prefix(&with), [BgCmd::OpenInRustyfiles]);
