@@ -5,7 +5,8 @@
 //! Director seems to so far only work when using Windows Explorer"). A program whose files are not files on THIS disk (a remote
 //! desktop session, a tool that carries the clipboard between PCs, a mail program's attachments, an archive opened in Explorer)
 //! cannot put paths on the clipboard (`CF_HDROP`), and paths were the only thing rustyfiles pasted. Such a program offers the
-//! shell's two formats instead: "FileGroupDescriptorW", a list of names with sizes and times, and "FileContents", the bytes of the
+//! shell's two formats instead: "FileGroupDescriptorW" (older tools send the same list in ANSI as "FileGroupDescriptor"), a list of
+//! names with sizes and times, and "FileContents", the bytes of the
 //! i-th of them, usually as a stream that is read while the source fetches. Explorer pastes them; this module does the same.
 //!
 //! WHAT IS WRITTEN. Each item goes under the folder pasted into, at its relative path ("folder\sub\file.txt" makes the folders).
@@ -33,14 +34,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
 use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IDataObject, IStream, STATFLAG_NONAME, STATSTG, STGM_CREATE, STGM_READWRITE, STGM_SHARE_EXCLUSIVE, STGMEDIUM, STREAM_SEEK_SET,
     TYMED_HGLOBAL, TYMED_ISTORAGE, TYMED_ISTREAM,
 };
 use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Ole::{CF_HDROP, OleGetClipboard, OleInitialize, OleUninitialize, ReleaseStgMedium};
-use windows::core::w;
+use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, OleGetClipboard, OleInitialize, OleUninitialize, ReleaseStgMedium};
+use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, IDataObjectAsyncCapability};
+use windows::core::{Interface, w};
 
 // ------------------------------------------------------------------ pure: the list, the names, the plan
 
@@ -58,6 +61,8 @@ pub struct Item {
 
 /// The size of one `FILEDESCRIPTORW`: five 32-bit and 64-bit fields (72 bytes) and a name of `MAX_PATH` UTF-16 units.
 const DESCRIPTOR: usize = 592;
+/// The size of one `FILEDESCRIPTORA`: the same fields in the same places and a name of `MAX_PATH` ANSI bytes.
+const DESCRIPTOR_ANSI: usize = 332;
 const FD_ATTRIBUTES: u32 = 0x4;
 const FD_WRITESTIME: u32 = 0x20;
 const FD_FILESIZE: u32 = 0x40;
@@ -66,16 +71,49 @@ const ATTRIBUTE_DIRECTORY: u32 = 0x10;
 /// Reads a `FILEGROUPDESCRIPTORW` (a count, then that many descriptors). A count that says more than the bytes hold gives the items
 /// that are there; the i-th item of the result is the i-th of the source, which is the index its contents are asked for with.
 pub fn parse_group(bytes: &[u8]) -> Vec<Item> {
+    parse_group_as(bytes, DESCRIPTOR, |d| {
+        let name: Vec<u16> = d[72..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
+        String::from_utf16_lossy(&name)
+    })
+}
+
+/// Reads a `FILEGROUPDESCRIPTORA`, the ANSI form of the same list (issue 5524: a link cable tool offers only this form, so paste and
+/// drop found no files at all). The name is in the system code page, as the shell reads it.
+pub fn parse_group_ansi(bytes: &[u8]) -> Vec<Item> {
+    parse_group_as(bytes, DESCRIPTOR_ANSI, |d| {
+        let name = &d[72..];
+        let name = &name[..name.iter().position(|b| *b == 0).unwrap_or(name.len())];
+        decode_ansi(name)
+    })
+}
+
+/// A name in the system code page (code page 0 is the ANSI code page of this PC).
+fn decode_ansi(raw: &[u8]) -> String {
+    if raw.is_ascii() {
+        return String::from_utf8_lossy(raw).into_owned();
+    }
+    // SAFETY: the buffer is sized by the first call and filled by the second
+    unsafe {
+        let n = MultiByteToWideChar(0, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), raw, None);
+        if n <= 0 {
+            return String::from_utf8_lossy(raw).into_owned();
+        }
+        let mut out = vec![0u16; n as usize];
+        let n = MultiByteToWideChar(0, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), raw, Some(&mut out));
+        if n <= 0 { String::from_utf8_lossy(raw).into_owned() } else { String::from_utf16_lossy(&out[..n as usize]) }
+    }
+}
+
+fn parse_group_as(bytes: &[u8], descriptor: usize, name: impl Fn(&[u8]) -> String) -> Vec<Item> {
     let Some(count) = bytes.get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize) else { return Vec::new() };
     let mut out = Vec::new();
     for i in 0..count {
-        let Some(d) = bytes.get(4 + i * DESCRIPTOR..4 + (i + 1) * DESCRIPTOR) else { break };
+        let Some(d) = bytes.get(4 + i * descriptor..4 + (i + 1) * descriptor) else { break };
         let at = |o: usize| u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]);
         let flags = at(0);
         let attributes = if flags & FD_ATTRIBUTES != 0 { at(36) } else { 0 };
-        let name: Vec<u16> = d[72..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
         out.push(Item {
-            name: String::from_utf16_lossy(&name),
+            name: name(d),
             is_dir: attributes & ATTRIBUTE_DIRECTORY != 0,
             size: (flags & FD_FILESIZE != 0).then(|| (u64::from(at(64)) << 32) | u64::from(at(68))),
             modified: (flags & FD_WRITESTIME != 0).then(|| (u64::from(at(60)) << 32) | u64::from(at(56))).filter(|t| *t != 0),
@@ -246,11 +284,36 @@ fn formats() -> (u16, u16) {
     unsafe { (RegisterClipboardFormatW(w!("FileGroupDescriptorW")) as u16, RegisterClipboardFormatW(w!("FileContents")) as u16) }
 }
 
+/// The ANSI form of the list (issue 5524).
+fn ansi_format() -> u16 {
+    unsafe { RegisterClipboardFormatW(w!("FileGroupDescriptor")) as u16 }
+}
+
 /// Does the clipboard hold virtual files and no ordinary ones? (Files with paths are pasted as files: `clipboard::get_files`.)
 pub fn clipboard_has() -> bool {
     let (group, contents) = formats();
     unsafe {
-        IsClipboardFormatAvailable(u32::from(group)).is_ok() && IsClipboardFormatAvailable(u32::from(contents)).is_ok() && IsClipboardFormatAvailable(u32::from(CF_HDROP.0)).is_err()
+        (IsClipboardFormatAvailable(u32::from(group)).is_ok() || IsClipboardFormatAvailable(u32::from(ansi_format())).is_ok())
+            && IsClipboardFormatAvailable(u32::from(contents)).is_ok()
+            && IsClipboardFormatAvailable(u32::from(CF_HDROP.0)).is_err()
+    }
+}
+
+/// The source's list of virtual files: the wide list when it offers one, else the ANSI list (issue 5524).
+fn listed_result(data: &IDataObject) -> anyhow::Result<Vec<Item>> {
+    let (group, _) = formats();
+    match ask(data, group, -1, TYMED_HGLOBAL.0 as u32) {
+        Ok(list) => {
+            anyhow::ensure!(list.0.tymed == TYMED_HGLOBAL.0 as u32, "the source's list of files came in a form that is not read here");
+            // SAFETY: the medium says its union holds a global block
+            Ok(parse_group(&unsafe { global_bytes(list.0.u.hGlobal, None) }))
+        }
+        Err(wide) => {
+            let list = ask(data, ansi_format(), -1, TYMED_HGLOBAL.0 as u32).map_err(|_| wide).context("the source's list of files")?;
+            anyhow::ensure!(list.0.tymed == TYMED_HGLOBAL.0 as u32, "the source's list of files came in a form that is not read here");
+            // SAFETY: the medium says its union holds a global block
+            Ok(parse_group_ansi(&unsafe { global_bytes(list.0.u.hGlobal, None) }))
+        }
     }
 }
 
@@ -350,12 +413,8 @@ pub fn write_all(data: &IDataObject, dest: &Path, progress: &mut dyn FnMut(Progr
 
 /// [`write_all`] with what to do about names that are there already.
 pub fn write_all_with(data: &IDataObject, dest: &Path, clash: Clash, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> anyhow::Result<Pasted> {
-    let (group, contents) = formats();
-    let list = ask(data, group, -1, TYMED_HGLOBAL.0 as u32).context("the source's list of files")?;
-    anyhow::ensure!(list.0.tymed == TYMED_HGLOBAL.0 as u32, "the source's list of files came in a form that is not read here");
-    // SAFETY: the medium says its union holds a global block
-    let items = parse_group(&unsafe { global_bytes(list.0.u.hGlobal, None) });
-    drop(list);
+    let (_, contents) = formats();
+    let items = listed_result(data)?;
     let (planned, arrived) = plan_with(&items, dest, &|p| p.symlink_metadata().is_ok(), clash);
     // (everything left out as the user asked: nothing to do, and nothing went wrong)
     if planned.is_empty() && clash == Clash::Skip {
@@ -588,21 +647,14 @@ fn produce_data_object(
     free_rx: &std::sync::mpsc::Receiver<Vec<u8>>,
     stop: &AtomicBool,
 ) {
-    let (group, contents) = formats();
-    let list = match ask(data, group, -1, TYMED_HGLOBAL.0 as u32).context("the source's list of files") {
-        Ok(m) => m,
+    let (_, contents) = formats();
+    let items = match listed_result(data) {
+        Ok(items) => items,
         Err(e) => {
             let _ = tx.send(StreamEvent::Fatal(format!("{e:#}")));
             return;
         }
     };
-    if list.0.tymed != TYMED_HGLOBAL.0 as u32 {
-        let _ = tx.send(StreamEvent::Fatal("the source's list of files came in a form that is not read here".into()));
-        return;
-    }
-    // SAFETY: the medium says its union holds a global block
-    let items = parse_group(&unsafe { global_bytes(list.0.u.hGlobal, None) });
-    drop(list);
     let (planned, arrived) = plan_with(&items, dest, &|p| p.symlink_metadata().is_ok(), clash);
     if planned.is_empty() && clash == Clash::Skip {
         let _ = tx.send(StreamEvent::Plan { planned: Vec::new(), arrived: Vec::new() });
@@ -892,14 +944,61 @@ fn new_drop_dir(root: &Path) -> PathBuf {
 
 /// The source's list of virtual files, when it offers one.
 fn listed(data: &IDataObject) -> Option<Vec<Item>> {
-    let (group, _) = formats();
-    let list = ask(data, group, -1, TYMED_HGLOBAL.0 as u32).ok()?;
-    (list.0.tymed == TYMED_HGLOBAL.0 as u32).then(|| parse_group(&unsafe { global_bytes(list.0.u.hGlobal, None) }))
+    listed_result(data).ok()
+}
+
+// WHY (issue 5774: an attachment dragged out of the new Outlook was not taken, File Explorer takes it). Such a drag comes from a
+// web view and has its paths in `CF_HDROP` like any other, but the file is downloaded only when asked for: the list is refused
+// while the button is held, and after the drop it is still refused until the target says it will take it the asynchronous way
+// (`IDataObjectAsyncCapability::StartOperation`). The drop target read it at once both times and got nothing.
+
+/// The source of a drag that makes its files at the drop, when `data` is one.
+fn delayed_source(data: &IDataObject) -> Option<IDataObjectAsyncCapability> {
+    let later: IDataObjectAsyncCapability = data.cast().ok()?;
+    let f = hdrop_format();
+    // SAFETY: COM calls on the drag's live data object
+    unsafe { (data.QueryGetData(&f).0 == 0 && later.GetAsyncMode().is_ok_and(|a| a.as_bool())).then_some(later) }
+}
+
+fn hdrop_format() -> FORMATETC {
+    FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
+}
+
+/// The files of such a drag. While it is over a window their names are not known yet: one stand-in path under `root`, so that the
+/// drop is taken. At the drop (`fetch`) the source makes the files (this waits for its download) and names them.
+fn delayed_paths(data: &IDataObject, later: &IDataObjectAsyncCapability, fetch: bool, root: &Path) -> Option<Vec<PathBuf>> {
+    if !fetch {
+        return Some(vec![root.join("attachment")]);
+    }
+    // SAFETY: COM calls on the drag's live data object; the medium says its union holds a global block with a `DROPFILES`
+    unsafe {
+        if let Err(e) = later.StartOperation(None) {
+            log::warn!("a drop of files made at the drop: {e}");
+            return None;
+        }
+        let got = ask(data, CF_HDROP.0, -1, TYMED_HGLOBAL.0 as u32).map(|m| {
+            let drop = HDROP(m.0.u.hGlobal.0);
+            (0..DragQueryFileW(drop, u32::MAX, None))
+                .map(|i| {
+                    let mut buf = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
+                    let len = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                    PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+                })
+                .collect::<Vec<_>>()
+        });
+        let result = got.as_ref().map_or_else(|e| e.code(), |_| windows::core::HRESULT(0));
+        let _ = later.EndOperation(result, None, DROPEFFECT_COPY.0);
+        got.inspect_err(|e| log::warn!("a drop of files made at the drop: {e}")).ok().filter(|paths| !paths.is_empty())
+    }
 }
 
 /// The paths of a drag of virtual files under `root`: with `fetch` false the paths its files will have (nothing is written), with
 /// `fetch` true the files are written and their real paths given. `None`: the drag lists no virtual file, or none could be written.
 pub fn drag_paths_under(data: &IDataObject, fetch: bool, root: &Path) -> Option<Vec<PathBuf>> {
+    // (first: a web page's drag also lists a ".url" shortcut to itself as a virtual file, which is not what was dragged)
+    if let Some(later) = delayed_source(data) {
+        return delayed_paths(data, &later, fetch, root);
+    }
     let items = listed(data)?;
     let mut slot = DROP_DIR.lock().unwrap_or_else(|e| e.into_inner());
     if !fetch {
@@ -1008,7 +1107,6 @@ fn link_tree(from: &Path, to: &Path, budget: &mut u32) -> std::io::Result<()> {
 
 /// [`drag_paths_under`] the drops' folder, for the GPUI fork's drop target: `data` is the drag's `IDataObject`, borrowed.
 pub fn drag_paths(data: *mut c_void, fetch: bool) -> Option<Vec<PathBuf>> {
-    use windows::core::Interface;
     // SAFETY: the drop target hands over its data object for the length of the call
     let data = unsafe { IDataObject::from_raw_borrowed(&data) }?;
     drag_paths_under(data, fetch, &drops_root())
@@ -1054,7 +1152,7 @@ mod tests {
     use windows::Win32::Foundation::{DV_E_FORMATETC, DV_E_LINDEX, E_NOTIMPL, E_OUTOFMEMORY, OLE_E_ADVISENOTSUPPORTED, S_OK};
     use windows::Win32::System::Com::{IAdviseSink, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM_0, STREAM_SEEK_END};
     use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc};
-    use windows::Win32::UI::Shell::SHCreateMemStream;
+    use windows::Win32::UI::Shell::{IDataObjectAsyncCapability_Impl, SHCreateMemStream};
     use windows::core::{BOOL, HRESULT, Ref, implement};
 
     /// (name, size told, a folder, time told)
@@ -1107,6 +1205,53 @@ mod tests {
         assert!(parse_group(&[]).is_empty());
         assert!(parse_group(&[1, 0]).is_empty());
         assert!(parse_group(&u32::MAX.to_le_bytes()).is_empty());
+    }
+
+    /// A `FILEGROUPDESCRIPTORA` as a source would build it (issue 5524).
+    fn group_ansi(items: &[Told]) -> Vec<u8> {
+        let mut out = (items.len() as u32).to_le_bytes().to_vec();
+        for (name, size, dir, time) in items {
+            let mut d = vec![0u8; DESCRIPTOR_ANSI];
+            let mut flags = 0u32;
+            if *dir {
+                flags |= FD_ATTRIBUTES;
+                d[36..40].copy_from_slice(&ATTRIBUTE_DIRECTORY.to_le_bytes());
+            }
+            if let Some(s) = size {
+                flags |= FD_FILESIZE;
+                d[64..68].copy_from_slice(&((*s >> 32) as u32).to_le_bytes());
+                d[68..72].copy_from_slice(&(*s as u32).to_le_bytes());
+            }
+            if let Some(t) = time {
+                flags |= FD_WRITESTIME;
+                d[56..60].copy_from_slice(&(*t as u32).to_le_bytes());
+                d[60..64].copy_from_slice(&((*t >> 32) as u32).to_le_bytes());
+            }
+            d[0..4].copy_from_slice(&flags.to_le_bytes());
+            d[72..72 + name.len().min(259)].copy_from_slice(&name.as_bytes()[..name.len().min(259)]);
+            out.extend(d);
+        }
+        out
+    }
+
+    /// Issue 5524: a tool that offers only the ANSI list still pastes its files.
+    #[test]
+    fn an_ansi_list_is_read_and_its_files_are_written() {
+        let told: [Told; 2] = [("rapor.pdf", Some(5), false, Some(133_000_000_000_000_000)), ("Klasor", None, true, None)];
+        let bytes = group_ansi(&told);
+        assert_eq!(bytes.len(), 4 + 2 * DESCRIPTOR_ANSI);
+        let items = parse_group_ansi(&bytes);
+        assert_eq!(items[0], Item { name: "rapor.pdf".into(), is_dir: false, size: Some(5), modified: Some(133_000_000_000_000_000) });
+        assert!(items[1].is_dir);
+        assert!(parse_group_ansi(&[]).is_empty());
+
+        let dir = scratch("ansi");
+        let data: IDataObject = Source { formats: formats(), ansi: true, group: bytes, files: vec![Some(b"hello".to_vec()), None], streams: false, storages: false }.into();
+        let got = write_all(&data, &dir, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!((got.failed, got.arrived.len()), (0, 2), "{:?}", got.first_error);
+        assert_eq!(std::fs::read(dir.join("rapor.pdf")).unwrap(), b"hello");
+        assert!(dir.join("Klasor").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1184,6 +1329,8 @@ mod tests {
     #[implement(IDataObject)]
     struct Source {
         formats: (u16, u16),
+        /// Offer the list only in its ANSI form (issue 5524).
+        ansi: bool,
         group: Vec<u8>,
         /// The contents by index; `None`: the source fails for that one.
         files: Vec<Option<Vec<u8>>>,
@@ -1209,7 +1356,7 @@ mod tests {
     impl IDataObject_Impl for Source_Impl {
         fn GetData(&self, f: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
             let f = unsafe { &*f };
-            if f.cfFormat == self.formats.0 {
+            if f.cfFormat == if self.ansi { ansi_format() } else { self.formats.0 } {
                 return global_medium(&self.group);
             }
             if f.cfFormat != self.formats.1 {
@@ -1241,7 +1388,7 @@ mod tests {
         }
         fn QueryGetData(&self, f: *const FORMATETC) -> HRESULT {
             let f = unsafe { &*f };
-            if f.cfFormat == self.formats.0 || f.cfFormat == self.formats.1 { S_OK } else { DV_E_FORMATETC }
+            if f.cfFormat == if self.ansi { ansi_format() } else { self.formats.0 } || f.cfFormat == self.formats.1 { S_OK } else { DV_E_FORMATETC }
         }
         fn GetCanonicalFormatEtc(&self, _: *const FORMATETC, _: *mut FORMATETC) -> HRESULT {
             E_NOTIMPL
@@ -1264,7 +1411,7 @@ mod tests {
     }
 
     fn source(told: &[Told], files: Vec<Option<Vec<u8>>>, streams: bool) -> IDataObject {
-        Source { formats: formats(), group: group(told), files, streams, storages: false }.into()
+        Source { formats: formats(), ansi: false, group: group(told), files, streams, storages: false }.into()
     }
 
     /// Issue 4580: a mail Outlook drags out comes as a structured storage, and is written as the compound file (`.msg`) it is.
@@ -1276,7 +1423,7 @@ mod tests {
         let dir = scratch("storage");
         let told: [Told; 1] = [("Teklif - Aralık.msg", None, false, None)];
         let mail = b"Subject: teklif\r\n\r\nmerhaba".repeat(500);
-        let data: IDataObject = Source { formats: formats(), group: group(&told), files: vec![Some(mail.clone())], streams: false, storages: true }.into();
+        let data: IDataObject = Source { formats: formats(), ansi: false, group: group(&told), files: vec![Some(mail.clone())], streams: false, storages: true }.into();
         let got = write_all(&data, &dir, &mut |_| {}, &AtomicBool::new(false)).unwrap();
         assert_eq!((got.failed, got.arrived.len()), (0, 1), "{:?}", got.first_error);
         let path = dir.join("Teklif - Aralık.msg");
@@ -1459,6 +1606,85 @@ mod tests {
         // a drag that lists nothing is not taken
         assert!(drag_paths_under(&source(&[], Vec::new(), true), true, &root).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A drag like a web view's: the paths are refused until the target starts the asynchronous operation.
+    #[implement(IDataObject, IDataObjectAsyncCapability)]
+    struct DelayedSource {
+        path: String,
+        started: std::sync::Arc<AtomicBool>,
+    }
+
+    #[allow(non_snake_case)]
+    impl IDataObject_Impl for DelayedSource_Impl {
+        fn GetData(&self, f: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+            if unsafe { (*f).cfFormat } != CF_HDROP.0 || !self.started.load(Ordering::Relaxed) {
+                return Err(DV_E_FORMATETC.into());
+            }
+            // a DROPFILES: the offset of the names (20), a point, two flags (the second: wide names), the names, two zeros
+            let mut bytes = 20u32.to_le_bytes().to_vec();
+            bytes.extend([0u8; 12]);
+            bytes.extend(1u32.to_le_bytes());
+            bytes.extend(self.path.encode_utf16().chain([0, 0]).flat_map(u16::to_le_bytes));
+            global_medium(&bytes)
+        }
+        fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn QueryGetData(&self, f: *const FORMATETC) -> HRESULT {
+            if unsafe { (*f).cfFormat } == CF_HDROP.0 { S_OK } else { DV_E_FORMATETC }
+        }
+        fn GetCanonicalFormatEtc(&self, _: *const FORMATETC, _: *mut FORMATETC) -> HRESULT {
+            E_NOTIMPL
+        }
+        fn SetData(&self, _: *const FORMATETC, _: *const STGMEDIUM, _: BOOL) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn EnumFormatEtc(&self, _: u32) -> windows::core::Result<IEnumFORMATETC> {
+            Err(E_NOTIMPL.into())
+        }
+        fn DAdvise(&self, _: *const FORMATETC, _: u32, _: Ref<IAdviseSink>) -> windows::core::Result<u32> {
+            Err(OLE_E_ADVISENOTSUPPORTED.into())
+        }
+        fn DUnadvise(&self, _: u32) -> windows::core::Result<()> {
+            Err(OLE_E_ADVISENOTSUPPORTED.into())
+        }
+        fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
+            Err(OLE_E_ADVISENOTSUPPORTED.into())
+        }
+    }
+
+    #[allow(non_snake_case)]
+    impl IDataObjectAsyncCapability_Impl for DelayedSource_Impl {
+        fn SetAsyncMode(&self, _: BOOL) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetAsyncMode(&self) -> windows::core::Result<BOOL> {
+            Ok(true.into())
+        }
+        fn StartOperation(&self, _: Ref<windows::Win32::System::Com::IBindCtx>) -> windows::core::Result<()> {
+            self.started.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+        fn InOperation(&self) -> windows::core::Result<BOOL> {
+            Ok(self.started.load(Ordering::Relaxed).into())
+        }
+        fn EndOperation(&self, _: HRESULT, _: Ref<windows::Win32::System::Com::IBindCtx>, _: u32) -> windows::core::Result<()> {
+            self.started.store(false, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// Issue 5774: an attachment of the new Outlook is taken while over, and asked for the asynchronous way at the drop.
+    #[test]
+    fn a_drag_whose_files_are_made_at_the_drop_is_taken_and_asked_for() {
+        let started = std::sync::Arc::new(AtomicBool::new(false));
+        let data: IDataObject = DelayedSource { path: r"C:\Temp\chrome_drag1\Teklif.pdf".into(), started: started.clone() }.into();
+        let root = PathBuf::from(r"C:\Temp\rustyfiles-drop");
+        assert_eq!(drag_paths_under(&data, false, &root), Some(vec![root.join("attachment")]));
+        assert!(!started.load(Ordering::Relaxed), "nothing is asked for while the drag is only over the window");
+        assert_eq!(drag_paths_under(&data, true, &root), Some(vec![PathBuf::from(r"C:\Temp\chrome_drag1\Teklif.pdf")]));
+        assert!(!started.load(Ordering::Relaxed), "the operation is ended");
     }
 
     /// An `IStream` that yields `first_chunk` on the first `Read`, then blocks on `gate` until released (simulating a

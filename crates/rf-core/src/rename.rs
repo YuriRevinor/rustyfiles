@@ -196,8 +196,8 @@ const RESERVED: [&str; 30] = [
 /// File Explorer's rule for several items renamed to one name (discussion 1214): when every new name is the same, they become
 /// "name (1)", "name (2)", ... in order, the number before the extension ("photo (2).jpg"). `None` when the names differ (a pattern
 /// made them different already) or there is only one. `taken` says whether a name is used by another item of the folder (compared
-/// without case); such a number is skipped, as Explorer skips it.
-pub fn number_same_names(names: &[String], taken: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+/// without case); such a number is skipped, as Explorer skips it. `number` writes the number as Settings has it (issue 5754).
+pub fn number_same_names(names: &[String], number: impl Fn(u32) -> String, taken: impl Fn(&str) -> bool) -> Option<Vec<String>> {
     if names.len() < 2 || names[0].is_empty() || names.iter().any(|n| n.to_lowercase() != names[0].to_lowercase()) {
         return None;
     }
@@ -208,7 +208,7 @@ pub fn number_same_names(names: &[String], taken: impl Fn(&str) -> bool) -> Opti
     let mut out = Vec::with_capacity(names.len());
     let mut n = 1u32;
     while out.len() < names.len() {
-        let candidate = format!("{stem} ({n}){ext}");
+        let candidate = format!("{stem}{}{ext}", number(n));
         n += 1;
         if !taken(&candidate) {
             out.push(candidate);
@@ -249,6 +249,42 @@ fn find_regex(spec: &RenameSpec) -> Option<Result<regex::Regex, RenameError>> {
     Some(RegexBuilder::new(&pat).case_insensitive(*case_insensitive).build().map_err(|e| RenameError::BadRegex(e.to_string().lines().last().unwrap_or("").trim().to_string())))
 }
 
+/// `replace` with every `$1` written as `${1}`, for a pattern of `groups` groups (the whole match, `$0`, counted).
+///
+/// WHY: the regex crate takes all the letters, digits and `_` after a `$` as the group's name, so `$1_new` asked for a group called
+/// "1_new", and what group 1 had found was dropped from the file's name. Here the number ends with its digits, as in other editors:
+/// the longest one that is a group (`$10` with one group is group 1 and a "0"). A number no group has stays as it was typed.
+fn numbered_groups(replace: &str, groups: usize) -> String {
+    let mut out = String::with_capacity(replace.len() + 8);
+    let mut rest = replace;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            // `$$`, `${name}` and `$name` are left to the crate, each taken whole: no group starts inside them. A brace that is never
+            // closed is text, and must not find the `}` of a number written after it.
+            let whole = match rest.as_bytes().first() {
+                Some(b'$') => 1,
+                Some(b'{') => rest.find('}').map_or(0, |end| end + 1),
+                _ => 0,
+            };
+            out.push_str(if whole == 0 && rest.starts_with('{') { "$$" } else { "$" });
+            out.push_str(&rest[..whole]);
+            rest = &rest[whole..];
+        } else if let Some(n) = (1..=digits).rev().find(|&n| rest[..n].parse::<usize>().is_ok_and(|g| g < groups)) {
+            out.push_str("${");
+            out.push_str(&rest[..n]);
+            out.push('}');
+            rest = &rest[n..];
+        } else {
+            out.push_str("$$");
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Result<regex::Regex, RenameError>>) -> Result<String, RenameError> {
     let (stem, ext) = split_ext(&item.name, item.is_dir);
     let (target, tail): (&str, &str) = if spec.include_ext { (&item.name, "") } else { (stem, ext) };
@@ -257,7 +293,7 @@ fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Resul
             if let Some(re) = re {
                 let re = re.as_ref().map_err(Clone::clone)?;
                 if *regex {
-                    re.replace_all(target, replace.as_str()).into_owned()
+                    re.replace_all(target, numbered_groups(replace, re.captures_len()).as_str()).into_owned()
                 } else {
                     re.replace_all(target, regex::NoExpand(replace.as_str())).into_owned()
                 }
@@ -472,15 +508,19 @@ mod tests {
     /// Discussion 1214: several items renamed to one name are numbered as File Explorer numbers them.
     #[test]
     fn several_items_renamed_to_one_name_are_numbered() {
+        let explorer = |n: u32| format!(" ({n})");
         let same = vec!["Holiday".to_string(); 3];
-        assert_eq!(super::number_same_names(&same, |_| false).unwrap(), ["Holiday (1)", "Holiday (2)", "Holiday (3)"]);
+        assert_eq!(super::number_same_names(&same, explorer, |_| false).unwrap(), ["Holiday (1)", "Holiday (2)", "Holiday (3)"]);
         let with_ext = vec!["photo.jpg".to_string(), "PHOTO.jpg".to_string()];
-        assert_eq!(super::number_same_names(&with_ext, |_| false).unwrap(), ["photo (1).jpg", "photo (2).jpg"]);
+        assert_eq!(super::number_same_names(&with_ext, explorer, |_| false).unwrap(), ["photo (1).jpg", "photo (2).jpg"]);
         // a number another item of the folder already has is skipped
-        assert_eq!(super::number_same_names(&same[..2], |n| n == "Holiday (1)").unwrap(), ["Holiday (2)", "Holiday (3)"]);
-        assert!(super::number_same_names(&["a".to_string(), "b".to_string()], |_| false).is_none(), "different names stay");
-        assert!(super::number_same_names(&["a".to_string()], |_| false).is_none(), "one item stays");
-        assert_eq!(super::number_same_names(&vec![".env".to_string(); 2], |_| false).unwrap(), [".env (1)", ".env (2)"]);
+        assert_eq!(super::number_same_names(&same[..2], explorer, |n| n == "Holiday (1)").unwrap(), ["Holiday (2)", "Holiday (3)"]);
+        assert!(super::number_same_names(&["a".to_string(), "b".to_string()], explorer, |_| false).is_none(), "different names stay");
+        assert!(super::number_same_names(&["a".to_string()], explorer, |_| false).is_none(), "one item stays");
+        assert_eq!(super::number_same_names(&vec![".env".to_string(); 2], explorer, |_| false).unwrap(), [".env (1)", ".env (2)"]);
+        // the number written another way stays before the extension, and a taken name is still skipped (issue 5754)
+        let low_line = |n: u32| format!("_{n:02}");
+        assert_eq!(super::number_same_names(&with_ext, low_line, |n| n == "photo_01.jpg").unwrap(), ["photo_02.jpg", "photo_03.jpg"]);
     }
 
     /// Issue 370's own examples, and the rest of the characters.
@@ -609,6 +649,25 @@ mod tests {
         let s = fr(r"(\d{4})-(\d{2})-(\d{2})", "$3.$2.$1", false, true);
         assert_eq!(ok(compute(&items(&["rapor 2024-03-15.pdf"]), &s)), ["rapor 15.03.2024.pdf"]);
         assert!(matches!(compute(&items(&["a"]), &fr("(", "", false, true))[0], Err(RenameError::BadRegex(_))));
+    }
+
+    /// `$1` is group 1 whatever is typed after it: "IMG_001.jpg" with `IMG_(\d+)` and `Trip $1_edit` became "Trip .jpg".
+    #[test]
+    fn a_group_number_ends_where_its_digits_end() {
+        let one = |find: &str, replace: &str, name: &str| ok(compute(&items(&[name]), &fr(find, replace, false, true))).remove(0);
+        assert_eq!(one(r"IMG_(\d+)", "Trip $1_edit", "IMG_001.jpg"), "Trip 001_edit.jpg");
+        assert_eq!(one(r"(\w+)-(\w+)", "$2x$1y", "a-b.txt"), "bxay.txt");
+        // the longest number that is a group: with one group, `$10` is group 1 and a "0"
+        assert_eq!(one(r"v(\d)", "v$10", "v2.txt"), "v20.txt");
+        assert_eq!(one("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)", "$10$1", "abcdefghij.txt"), "ja.txt");
+        // a number no group has stays as typed instead of vanishing
+        assert_eq!(one("(a)", "$1 $5", "a.txt"), "a $5.txt");
+        // what the crate reads itself is left to it: the whole match, braces, names and an escaped dollar
+        assert_eq!(one("(?<year>\\d+)", "$0 ${1}_ $year ${year}_ $$1", "24.txt"), "24 24_ 24 24_ $1.txt");
+        // a brace that is never closed is text, and the group after it is still read
+        assert_eq!(one("(a)", "${ $1_b", "a.txt"), "${ a_b.txt");
+        assert_eq!(one("(a)", "[${x $1}]$1", "a.txt"), "[]a.txt");
+        assert_eq!(one("(a)", "$99999999999999999999999 $", "a.txt"), "$99999999999999999999999 $.txt");
     }
 
     #[test]

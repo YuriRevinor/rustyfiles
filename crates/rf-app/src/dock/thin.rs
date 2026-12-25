@@ -60,14 +60,14 @@ const READ_GAP_MS: u64 = 50;
 /// Smooth height transition when switching between a maximized thin bar and floating islands (issue 2580).
 const MAXIMIZED_TRANSITION_MS: u32 = 200;
 
-fn transition_duration(animations: bool, maximized_transition: bool) -> u32 {
+fn transition_duration(animations: bool, maximized_transition: bool, speed: u8) -> u32 {
     if !animations {
         return 0;
     }
     if maximized_transition {
-        MAXIMIZED_TRANSITION_MS
+        plan::paced(MAXIMIZED_TRANSITION_MS, speed)
     } else {
-        plan::hover_duration(true)
+        plan::hover_duration(true, speed)
     }
 }
 
@@ -121,12 +121,13 @@ struct MonThin {
 }
 
 impl MonThin {
-    fn new(mon: MonId, enabled: bool, keep_thin_on_hover: bool) -> MonThin {
-        let mut grow = Presence::new(plan::hover_duration(crate::settings::animations()));
+    fn new(mon: MonId, enabled: bool, keep_thin_on_hover: bool, thin_when_idle: bool) -> MonThin {
+        let mut grow = Presence::new(plan::hover_duration(crate::settings::animations(), 100));
         grow.enter(0);
         let mut model = Model::new();
         model.inputs.enabled = enabled;
         model.inputs.keep_thin_on_hover = keep_thin_on_hover;
+        model.inputs.thin_when_idle = thin_when_idle;
         MonThin { mon, model, zone: None, grow, last_maximized: false, waker: None, wake_gen: 0 }
     }
 }
@@ -137,6 +138,9 @@ struct ThinHost {
     enabled: bool,
     /// The dock stays thin under the pointer while a maximised window stands on its band.
     keep_thin_on_hover: bool,
+    /// "Keep the dock thin while no window is open" (`dock_thin_when_idle`, issue 3834): the walk also looks for open windows, and an
+    /// empty desktop makes the dock thin as a window on the band does.
+    thin_when_idle: bool,
     /// Either the thin dock OR the maximised backdrop needs maximised-window tracking (`ZoomWatch`).
     watch_maximized: bool,
     /// True after `watch_maximized` turns on until the first `read_maximized` walk completes (`apply_maximized`), so
@@ -147,6 +151,8 @@ struct ThinHost {
     /// middle island stayed at its full height inside the thin bar and its rounded ends stood out of it ("you can see the difference
     /// in the tool bar and real bar line"); with a window maximised it was thin and there was no step.
     one_bar: bool,
+    /// The One bar is showing task buttons with window titles (`window_titles()`), so hover expansion is disabled.
+    titles: bool,
     t0: Instant,
     watch: Option<ZoomWatch>,
     reading: bool,
@@ -302,15 +308,17 @@ pub fn start(cx: &mut App) {
     }
     let (tx, mut rx) = unbounded::<()>();
     *KICK.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
-    let mons: Vec<MonThin> = host::dock_monitors(cx).into_iter().map(|(id, _)| MonThin::new(id, false, false)).collect();
+    let mons: Vec<MonThin> = host::dock_monitors(cx).into_iter().map(|(id, _)| MonThin::new(id, false, false, false)).collect();
     log::info!("dock: the thin dock starts with docks {:?}", mons.iter().map(|m| m.mon.0).collect::<Vec<_>>());
     cx.set_global(ThinHost {
         mons,
         enabled: false,
         keep_thin_on_hover: false,
+        thin_when_idle: false,
         watch_maximized: false,
         first_read_pending: false,
         one_bar: false,
+        titles: false,
         // (a clock that started long ago: the full dock is settled, not just arrived)
         t0: Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now),
         watch: None,
@@ -347,11 +355,12 @@ pub fn docks_changed(cx: &mut App) {
     let Some(h) = me(cx) else { return };
     let enabled = h.enabled;
     let keep_thin_on_hover = h.keep_thin_on_hover;
+    let thin_when_idle = h.thin_when_idle;
     let watch_maximized = h.watch_maximized;
     h.mons.retain(|m| ids.contains(&m.mon));
     let have: Vec<MonId> = h.mons.iter().map(|m| m.mon).collect();
     for id in rf_win::dock::monitors::new_ids(&have, &ids) {
-        h.mons.push(MonThin::new(id, enabled, keep_thin_on_hover));
+        h.mons.push(MonThin::new(id, enabled, keep_thin_on_hover, thin_when_idle));
     }
     log::info!("dock: the thin dock follows docks {:?}", h.mons.iter().map(|m| m.mon.0).collect::<Vec<_>>());
     layout_applied(cx);
@@ -363,6 +372,8 @@ pub fn docks_changed(cx: &mut App) {
 
 /// The settings were read: follow the thin-dock and maximised-backdrop switches.
 pub fn on_settings(cx: &mut App) {
+    // (an empty desktop makes the dock thin only where the thin dock itself is on: issue 3834)
+    let thin_when_idle = cx.try_global::<Settings>().is_some_and(|s| s.dock_thin_when_maximized && s.dock_thin_when_idle);
     let (want_thin, keep_thin_on_hover, want_backdrop, one_bar) = cx.try_global::<Settings>().map_or((false, false, false, false), |s| {
         // (task buttons live in the thin bar: the bar is thin with them whatever the thin-dock switch says)
         // ("Orta ada yan adalar kadar alçak": the thin dock with a window always on the band, as in the one bar, and no growing under
@@ -375,11 +386,20 @@ pub fn on_settings(cx: &mut App) {
         )
     });
     let want_watch = want_thin || want_backdrop;
+    let titles = window_titles();
     let Some(h) = me(cx) else { return };
-    if h.enabled == want_thin && h.keep_thin_on_hover == keep_thin_on_hover && h.watch_maximized == want_watch && h.one_bar == one_bar {
+    if h.enabled == want_thin
+        && h.keep_thin_on_hover == keep_thin_on_hover
+        && h.watch_maximized == want_watch
+        && h.one_bar == one_bar
+        && h.thin_when_idle == thin_when_idle
+        && h.titles == titles
+    {
         return;
     }
     h.one_bar = one_bar;
+    h.thin_when_idle = thin_when_idle;
+    h.titles = titles;
     let was_thin = h.enabled;
     h.keep_thin_on_hover = keep_thin_on_hover;
     let was_watch = h.watch_maximized;
@@ -388,6 +408,14 @@ pub fn on_settings(cx: &mut App) {
     for m in &mut h.mons {
         m.model.inputs.enabled = want_thin;
         m.model.inputs.keep_thin_on_hover = keep_thin_on_hover;
+        m.model.inputs.thin_when_idle = thin_when_idle;
+        if !thin_when_idle {
+            m.model.inputs.idle = false;
+        }
+        if keep_thin_on_hover || titles {
+            m.model.inputs.near = false;
+            m.model.inputs.open = false;
+        }
     }
     ENABLED.store(want_watch, Ordering::Relaxed);
     if want_watch && !was_watch {
@@ -399,10 +427,12 @@ pub fn on_settings(cx: &mut App) {
         h.watch = None;
         for m in &mut h.mons {
             m.model.inputs.maximized = false;
+            m.model.inputs.idle = false;
             m.model.inputs.near = false;
         }
     }
     if want_thin {
+        sync_poller(cx);
         read_maximized(cx);
         reevaluate_all(cx);
         return;
@@ -464,12 +494,12 @@ fn zone_now(mon: MonId, cx: &App) -> Option<Zone> {
 /// next turn. It does not make the dock near by itself any more: a pointer that only crosses the thin dock is on the island for a
 /// moment too, and the dock grew for it (`rf_win::dock::thin::Intent`: it has to come to rest, or press).
 pub fn pointer_on_island(mon: MonId, cx: &mut App) {
-    if !ENABLED.load(Ordering::Relaxed) {
+    if !ENABLED.load(Ordering::Relaxed) || window_titles() || host::is_fullscreen_on(mon, cx) {
         return;
     }
     let Some(h) = me(cx) else { return };
     let Some(m) = h.mon_mut(mon) else { return };
-    if m.model.inputs.enabled && m.model.inputs.maximized && !m.model.inputs.near {
+    if m.model.needs_polling() && !m.model.inputs.near {
         let _ = poll(cx);
     }
 }
@@ -497,7 +527,9 @@ fn read_maximized(cx: &mut App) {
         loop {
             // (asked anew for every walk: a dock may have come, gone or changed its size since the last one)
             let asked = cx.update(what_to_ask);
-            let seen: Vec<(MonId, bool, bool)> = cx
+            // (the open windows are looked for only while "keep the dock thin while no window is open" is on: issue 3834)
+            let want_open = cx.update(|cx| cx.try_global::<ThinHost>().is_some_and(|h| h.thin_when_idle));
+            let seen: Vec<(MonId, bool, bool, bool)> = cx
                 .background_executor()
                 .spawn(async move {
                     asked
@@ -505,8 +537,8 @@ fn read_maximized(cx: &mut App) {
                         .map(|(id, handle, glass, edge)| {
                             // (the home dock follows the primary monitor, whichever handle it has now)
                             let handle = if id.is_home() { rf_win::dock::primary_monitor().map_or(handle, |p| p.handle) } else { handle };
-                            let (on_band, zoomed) = zoomwatch::band_on_edge(handle, glass, edge);
-                            (id, on_band, zoomed)
+                            let (on_band, zoomed, open) = zoomwatch::band_on_edge_open(handle, glass, edge, want_open);
+                            (id, on_band, zoomed, want_open && !open)
                         })
                         .collect()
                 })
@@ -521,7 +553,7 @@ fn read_maximized(cx: &mut App) {
 }
 
 /// The answer of a walk. True: events came meanwhile, walk again.
-fn apply_maximized(seen: Vec<(MonId, bool, bool)>, cx: &mut App) -> bool {
+fn apply_maximized(seen: Vec<(MonId, bool, bool, bool)>, cx: &mut App) -> bool {
     let Some(h) = me(cx) else { return false };
     let again = std::mem::take(&mut h.read_again);
     if !again || !h.watch_maximized {
@@ -534,7 +566,8 @@ fn apply_maximized(seen: Vec<(MonId, bool, bool)>, cx: &mut App) -> bool {
     let thin_on = h.enabled;
     let one_bar = h.one_bar;
     let mut changed = Vec::new();
-    for (id, now, zoomed) in seen {
+    let thin_when_idle = h.thin_when_idle;
+    for (id, now, zoomed, idle) in seen {
         // (the one-bar style: as if a window stood on every band, see `ThinHost::one_bar`)
         let now = now || one_bar;
         // (at info, and a dock the walk asked about but that has no thin state of its own at warn: on a second monitor the thin dock and
@@ -550,6 +583,18 @@ fn apply_maximized(seen: Vec<(MonId, bool, bool)>, cx: &mut App) -> bool {
             }
             log::info!("dock: a window on the band is {} on the monitor of dock {}", if now { "there" } else { "gone" }, id.0);
             changed.push(id);
+        }
+        // (no window open at all: thin as well, while "keep the dock thin while no window is open" is on, issue 3834)
+        let idle = idle && thin_when_idle;
+        if m.model.inputs.idle != idle {
+            m.model.inputs.idle = idle;
+            if !m.model.inputs.stands() {
+                m.model.inputs.near = false;
+            }
+            log::info!("dock: the desktop is {} on the monitor of dock {}", if idle { "empty" } else { "no longer empty" }, id.0);
+            if !changed.contains(&id) {
+                changed.push(id);
+            }
         }
         // (the bar's switch: a window only docked to the band is not a maximised one)
         if m.model.inputs.zoomed != zoomed {
@@ -572,10 +617,20 @@ fn apply_maximized(seen: Vec<(MonId, bool, bool)>, cx: &mut App) -> bool {
     again
 }
 
-/// The cursor is looked at while, and only while, a dock can be thin: a window stands on its band (`Model::needs_polling`).
-fn sync_poller(cx: &mut App) {
+/// Whether one monitor's dock needs the 60 ms cursor/popup poller: its model allows hover growth, task-button titles are off, and
+/// no full-screen window covers that monitor.
+fn should_poll(model: &Model, titles: bool, fullscreen: bool) -> bool {
+    model.needs_polling() && !titles && !fullscreen
+}
+
+/// The cursor is looked at while, and only while, a dock can grow on hover: a window stands on its band (`Model::needs_polling`),
+/// task-button titles are off, and the monitor is not covered by a full-screen window.
+pub(super) fn sync_poller(cx: &mut App) {
+    let titles = window_titles();
+    let wanted = cx
+        .try_global::<ThinHost>()
+        .is_some_and(|h| h.mons.iter().any(|m| should_poll(&m.model, titles, host::is_fullscreen_on(m.mon, cx))));
     let Some(h) = me(cx) else { return };
-    let wanted = h.mons.iter().any(|m| m.model.needs_polling());
     if !wanted {
         h.poller = None;
         h.poll_alive = false;
@@ -657,7 +712,7 @@ fn popup_grows_thin(keep_thin: bool, app_menu_open: bool, island_menu_open: bool
 }
 
 fn open_anything(cx: &App) -> bool {
-    let keep_thin = cx.try_global::<Settings>().is_some_and(|s| (s.dock_thin_when_maximized && s.dock_keep_thin_on_hover) || s.dock_middle_low);
+    let keep_thin = window_titles() || cx.try_global::<Settings>().is_some_and(|s| (s.dock_thin_when_maximized && s.dock_keep_thin_on_hover) || s.dock_middle_low);
     popup_grows_thin(
         keep_thin,
         super::app_menu::is_open(cx),
@@ -677,17 +732,18 @@ fn reevaluate_all(cx: &mut App) {
 /// if its rule says so (the home dock's) and asks for a look at the next deadline.
 fn reevaluate(mon: MonId, cx: &mut App) {
     let open = open_anything(cx) && host::active(cx) == mon;
+    let speed = plan::animation_speed(cx.try_global::<crate::settings::Settings>());
     let Some(h) = me(cx) else { return };
     let now = h.now_ms();
     let Some(m) = h.mon_mut(mon) else { return };
     m.model.inputs.open = open;
     let look = m.model.look(now);
     log::debug!("dock: thin look of dock {}: {:?} -> thin {} (wake {:?})", mon.0, m.model.inputs, look.thin, look.wake_at);
-    let maximized_transition = m.last_maximized != m.model.inputs.maximized;
-    m.last_maximized = m.model.inputs.maximized;
+    let maximized_transition = m.last_maximized != m.model.inputs.stands();
+    m.last_maximized = m.model.inputs.stands();
     let mut motion = false;
     if look.thin == m.grow.is_in() {
-        m.grow.set_duration(transition_duration(crate::settings::animations(), maximized_transition));
+        m.grow.set_duration(transition_duration(crate::settings::animations(), maximized_transition, speed));
         if look.thin {
             m.grow.leave(now);
         } else {
@@ -735,14 +791,15 @@ fn reevaluate(mon: MonId, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // (explicit names: `super::*` would bring the toolkit's own `test` attribute along and shadow the standard one)
-    use super::{ENABLED, MAXIMIZED_TRANSITION_MS, Ordering, Slot, Squeeze, compact_picture, fit_glass, picture, plan, popup_grows_thin, task_changed, titles_wanted, transition_duration};
+    use super::{ENABLED, MAXIMIZED_TRANSITION_MS, Model, Ordering, Slot, Squeeze, compact_picture, fit_glass, picture, plan, popup_grows_thin, should_poll, task_changed, titles_wanted, transition_duration};
 
     #[test]
     fn maximized_transition_uses_200ms_and_hover_keeps_160ms() {
-        assert_eq!(transition_duration(true, true), MAXIMIZED_TRANSITION_MS);
-        assert_eq!(transition_duration(true, false), plan::hover_duration(true));
-        assert_eq!(transition_duration(false, true), 0);
-        assert_eq!(transition_duration(false, false), 0);
+        assert_eq!(transition_duration(true, true, 100), MAXIMIZED_TRANSITION_MS);
+        assert_eq!(transition_duration(true, false, 100), plan::hover_duration(true, 100));
+        assert_eq!(transition_duration(true, true, 50), 2 * MAXIMIZED_TRANSITION_MS);
+        assert_eq!(transition_duration(false, true, 100), 0);
+        assert_eq!(transition_duration(false, false, 100), 0);
     }
     use rf_win::dock::layout::{self, ICON_REST};
     use rf_win::dock::magnify::{self, Frame};
@@ -1029,5 +1086,19 @@ mod tests {
         assert!(!popup_grows_thin(true, false, true, false));
         assert!(!popup_grows_thin(true, false, false, true));
         assert!(!popup_grows_thin(true, true, true, true));
+    }
+
+    #[test]
+    fn poller_stops_for_keep_thin_titles_and_fullscreen_per_monitor() {
+        let mut m = Model::new();
+        m.inputs.enabled = true;
+        m.inputs.maximized = true;
+        assert!(should_poll(&m, false, false));
+        assert!(!should_poll(&m, true, false), "window titles mode never expands on hover");
+        assert!(!should_poll(&m, false, true), "a full-screen window covers this monitor");
+        // secondary monitor remains pollable while another monitor is full-screen
+        assert!([true, false].into_iter().any(|fs| should_poll(&m, false, fs)));
+        m.inputs.keep_thin_on_hover = true;
+        assert!(!should_poll(&m, false, false), "keep_thin_on_hover / middle_low never expands");
     }
 }

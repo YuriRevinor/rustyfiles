@@ -164,9 +164,11 @@ impl AppMenu {
     }
 }
 
-/// The Start panel's measures at the size chosen in Settings (100 % where there are no settings: a test).
+/// The Start panel's measures at the size chosen in Settings (100 % where there are no settings: a test), a little narrower where the
+/// next island stands close (`grow_host::start_room`).
 pub(super) fn dims(cx: &App) -> page::Dims {
-    cx.try_global::<Settings>().map_or(page::DIMS, |s| page::dims(s.dock_start_size))
+    let d = cx.try_global::<Settings>().map_or(page::DIMS, |s| page::dims(s.dock_start_size));
+    super::grow_host::start_room(cx).map_or(d, |room| page::narrowed(d, room))
 }
 
 pub struct StartView {
@@ -494,7 +496,7 @@ impl StartView {
             app_hi: 0,
             power: PowerMenu::Closed,
             power_hi: 0,
-            power_items: power::items(false),
+            power_items: power::items(false, false),
             power_since: None,
             confirm_yes: false,
             _grace: None,
@@ -686,7 +688,7 @@ impl StartView {
         self.popup = None;
         self._watch = None;
         // (the pictures of the entries recommended now stay too: at most six, and the next opening shows them at once)
-        self.trim_icons_on_hide();
+        self.trim_icons_on_hide(cx);
         self._recs_task = None;
         self.reset_query(window, cx);
         cx.notify();
@@ -747,10 +749,7 @@ impl StartView {
                 let list = quick_search::apps();
                 let fresh = last.as_ref().is_none_or(|l| !Arc::ptr_eq(l, &list));
                 let sorted = fresh.then(|| {
-                    let mut v: Vec<AppEntry> = (*list).clone();
-                    startlist::sort_apps(&mut v, turkish);
-                    let rows = startlist::rows(&v, turkish);
-                    (v, rows)
+                    startlist::sort_and_rows((*list).clone(), turkish)
                 });
                 let pins = if have_pins { None } else { load_or_seed_pins(&list) };
                 (list, sorted, pins)
@@ -1235,7 +1234,7 @@ impl StartView {
                 let app = self.pin_cells.get(i).and_then(|&a| self.apps.get(a)).cloned()?;
                 let (col, row) = (i % self.dims.cols, (i % self.layout.per_page.max(1)) / self.dims.cols);
                 let top = RESULTS_TOP + page::HEAD_H;
-                Some((app, point(px(PAD + col as f32 * CELL_W + CELL_W / 2.0), px(top + row as f32 * page::TILE_H + page::TILE_H / 2.0))))
+                Some((app, point(px(PAD + col as f32 * self.dims.cell + self.dims.cell / 2.0), px(top + row as f32 * page::TILE_H + page::TILE_H / 2.0))))
             }
             // (a recommended entry is a document: it has no app menu)
             (_, _, Some(Cursor::App(j))) => {
@@ -1391,7 +1390,7 @@ impl StartView {
         let before = self.power;
         self.power = menu;
         if menu == PowerMenu::Open && before == PowerMenu::Closed {
-            self.power_items = power::items(power::hibernate_offered());
+            self.power_items = power::items(power::hibernate_offered(), power::switch_user_offered());
         }
         if matches!(menu, PowerMenu::Confirming(_)) {
             if before != menu {
@@ -1572,7 +1571,7 @@ impl StartView {
             cx.stop_propagation();
             return;
         }
-        if !m.control && !m.alt && !m.platform && key == "f4" && self.query.trim().is_empty() && self.overview && self.apps_ready {
+        if !m.control && !m.alt && !m.platform && key == "f4" && self.query.trim().is_empty() && page::letters_offered(self.page, self.overview) && self.apps_ready {
             self.open_alphabet(window, cx);
             cx.stop_propagation();
             return;
@@ -1712,7 +1711,7 @@ impl StartView {
     }
 
     fn open_alphabet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.overview || !self.live() || !self.apps_ready {
+        if !page::letters_offered(self.page, self.overview) || !self.live() || !self.apps_ready {
             return;
         }
         let cells = startlist::jump_index(&self.rows, self.turkish);
@@ -1833,7 +1832,8 @@ impl Render for StartView {
         let scale = cx.global::<Env>().scale;
         if (scale - self.icon_scale).abs() > 0.001 {
             self.icon_scale = scale;
-            self.icons.clear();
+            let evicted = self.icons.clear_returning();
+            super::tray_strip::retire(evicted, cx);
         }
         let pal = super::panel::palette(cx);
         let dark = pal.mix < 0.5;
@@ -2311,6 +2311,7 @@ pub(super) fn power_label(a: PowerAction) -> &'static str {
         PowerAction::Lock => t!("Kilitle"),
         PowerAction::Sleep => t!("Uyku"),
         PowerAction::Hibernate => t!("Hazırda beklet"),
+        PowerAction::SwitchUser => t!("Kullanıcı değiştir"),
         PowerAction::SignOut => t!("Oturumu kapat"),
         PowerAction::Restart => t!("Yeniden başlat"),
         PowerAction::Shutdown => t!("Bilgisayarı kapat"),
@@ -2322,6 +2323,7 @@ pub(super) fn power_icon(a: PowerAction) -> L {
         PowerAction::Lock => L::Lock,
         PowerAction::Sleep => L::Moon,
         PowerAction::Hibernate => L::Snowflake,
+        PowerAction::SwitchUser => L::Users,
         PowerAction::SignOut => L::LogOut,
         PowerAction::Restart => L::RotateCw,
         PowerAction::Shutdown => L::Power,

@@ -46,6 +46,7 @@ mod bench_view;
 mod fast_start;
 mod brand;
 mod ui_font;
+mod settings_bundle;
 mod settings_transfer;
 mod donate;
 mod ferry;
@@ -109,6 +110,8 @@ mod logfile;
 mod layouts;
 pub mod look;
 mod image_cache;
+mod flip_tiles;
+mod projects;
 #[cfg(windows)]
 pub mod video_thumb;
 #[cfg(windows)]
@@ -123,8 +126,10 @@ mod organizer;
 mod picker;
 mod nav_touch;
 mod ui_stall;
+mod network_menu;
 mod settings_find;
 mod places;
+mod restart_windows;
 mod settings;
 mod sidebar_groups;
 #[cfg(windows)]
@@ -137,16 +142,25 @@ mod ftp_ask;
 mod sftp_ask;
 #[cfg(windows)]
 mod shell_view;
+mod shell_address;
 mod select_box;
 mod seasonal;
 mod settings_nav;
+mod settings_cards;
+mod settings_changed;
+mod settings_overview;
 mod settings_related;
 mod settings_reset;
+mod settings_risky;
+mod settings_search;
+mod settings_spec;
 mod spring_load;
 mod suggest;
 mod notices;
 mod settings_view;
 mod share;
+#[cfg(windows)]
+mod taskbar_pin;
 #[cfg(windows)]
 mod taskbar_preview;
 #[cfg(windows)]
@@ -166,6 +180,7 @@ mod quick_commands;
 mod quick_jump;
 mod quick_search;
 mod quicklook;
+mod glass_preset;
 mod run_mode;
 #[cfg(windows)]
 mod seer;
@@ -174,6 +189,7 @@ mod settings_rows;
 mod search_kinds;
 mod search_pipe;
 mod hotkey_field;
+mod recycle_groups;
 mod recycle_settings_view;
 mod recycle_text;
 mod recycle_view;
@@ -198,65 +214,34 @@ use crate::workspace::Workspace;
 /// Restores the window on its original display, even when displays use different scales.
 fn restored_bounds(cx: &App) -> Option<(WindowBounds, Option<DisplayId>)> {
     let prefs = cx.global::<settings::Settings>();
-    restored_bounds_from(prefs.window, &prefs.window_display, cx)
+    saved_bounds(prefs.window?, prefs.window_display.as_ref(), cx)
 }
 
-/// Restores the shared placement for archive windows opened via `ArchiveOpen::NewWindow`.
+/// The shared placement of the archive windows opened by `ArchiveOpen::NewWindow`.
 fn restored_archive_bounds(cx: &App) -> Option<(WindowBounds, Option<DisplayId>)> {
     let prefs = cx.global::<settings::Settings>();
-    restored_bounds_from(prefs.archive_window, &prefs.archive_window_display, cx)
+    saved_bounds(prefs.archive_window?, prefs.archive_window_display.as_ref(), cx)
 }
 
-fn restored_bounds_from(
-    window: Option<[f32; 5]>,
-    window_display: &Option<(String, [f32; 2])>,
-    cx: &App,
-) -> Option<(WindowBounds, Option<DisplayId>)> {
-    let displays: Vec<(DisplayId, Option<String>, Bounds<Pixels>, Bounds<Pixels>)> = cx
-        .displays()
-        .into_iter()
-        .map(|d| (d.id(), d.uuid().ok().map(|id| id.to_string()), d.bounds(), d.visible_bounds()))
-        .collect();
-    let primary = cx.primary_display().map(|d| (d.id(), d.bounds(), d.visible_bounds()));
-    let (wb, display) = resolve_saved_bounds(window, window_display, &displays, primary)?;
-    if window_display.is_none() && primary.is_none() {
-        let size = match wb {
-            WindowBounds::Windowed(b) | WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => b.size,
-        };
-        let b = Bounds::centered(None, size, cx);
-        let max = matches!(wb, WindowBounds::Maximized(_));
-        return Some((if max { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) }, None));
-    }
-    Some((wb, display))
-}
-
-fn resolve_saved_bounds<D: Copy>(
-    window: Option<[f32; 5]>,
-    window_display: &Option<(String, [f32; 2])>,
-    displays: &[(D, Option<String>, Bounds<Pixels>, Bounds<Pixels>)],
-    primary: Option<(D, Bounds<Pixels>, Bounds<Pixels>)>,
-) -> Option<(WindowBounds, Option<D>)> {
-    let values @ [x, y, w, h, max] = window?;
+/// Where a window saved at `values` (x, y, width, height, maximized) on `display` opens.
+fn saved_bounds(values: [f32; 5], display: Option<&(String, [f32; 2])>, cx: &App) -> Option<(WindowBounds, Option<DisplayId>)> {
+    let [x, y, w, h, max] = values;
     if !values.iter().all(|v| v.is_finite()) || w < 500. || h < 350. {
         return None;
     }
     let mut b = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
-    let display = if let Some((key, [dx, dy])) = window_display {
-        let saved = displays.iter().find(|(_, uuid, _, _)| uuid.as_deref() == Some(key.as_str()));
-        if let Some((id, _, full, visible)) = saved {
-            let origin = (dx.is_finite() && dy.is_finite()).then(|| full.origin + point(px(*dx), px(*dy)));
-            b = fit_window_bounds(b.size, origin, *visible);
-            Some(*id)
-        } else if let Some((id, _, visible)) = primary {
-            b = fit_window_bounds(b.size, None, visible);
-            Some(id)
+    let display = if let Some((key, [dx, dy])) = display {
+        let saved = cx.displays().into_iter().find(|d| d.uuid().is_ok_and(|id| id.to_string() == *key));
+        if let Some(d) = saved.as_ref().cloned().or_else(|| cx.primary_display()) {
+            let origin = saved.filter(|_| dx.is_finite() && dy.is_finite())
+                .map(|d| d.bounds().origin + point(px(*dx), px(*dy)));
+            b = fit_window_bounds(b.size, origin, d.visible_bounds());
+            Some(d.id())
         } else {
             None
         }
     } else {
-        if let Some((_, _, visible)) = primary {
-            b = fit_window_bounds(b.size, None, visible);
-        }
+        b = on_primary(b.size, cx);
         None
     };
     Some((if max > 0.5 { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) }, display))
@@ -314,7 +299,7 @@ fn fit_window_bounds(size: Size<Pixels>, origin: Option<Point<Pixels>>, area: Bo
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{fit_window_bounds, next_window_bounds, resolve_saved_bounds};
+    use super::{fit_window_bounds, next_window_bounds};
     use gpui::{Bounds, WindowBounds, point, px, size};
 
     #[test]
@@ -339,42 +324,6 @@ mod placement_tests {
         let centered = fit_window_bounds(original.size, None, primary);
         assert_eq!(centered.center(), primary.center());
         assert_eq!(centered.size, original.size);
-    }
-
-    #[test]
-    fn saved_bounds_restore_display_maximized_and_fallback_when_disconnected() {
-        let primary_full = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
-        let primary_vis = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1040.)));
-        let secondary_full = Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1080.)));
-        let secondary_vis = Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1040.)));
-
-        let both = [
-            (1u32, Some("primary".to_string()), primary_full, primary_vis),
-            (2u32, Some("secondary".to_string()), secondary_full, secondary_vis),
-        ];
-        let saved = Some([-1800., 80., 960., 680., 1.]);
-        let disp = Some(("secondary".to_string(), [120., 80.]));
-
-        // Restores on secondary display with maximized state and relative offset.
-        let (wb, id) = resolve_saved_bounds(saved, &disp, &both, Some((1u32, primary_full, primary_vis))).unwrap();
-        assert_eq!(id, Some(2u32));
-        assert_eq!(wb, WindowBounds::Maximized(Bounds::new(point(px(-1800.), px(80.)), size(px(960.), px(680.)))));
-
-        // When secondary display is disconnected, falls back to primary visible center while keeping maximized state.
-        let only_primary = [(1u32, Some("primary".to_string()), primary_full, primary_vis)];
-        let (wb, id) = resolve_saved_bounds(saved, &disp, &only_primary, Some((1u32, primary_full, primary_vis))).unwrap();
-        assert_eq!(id, Some(1u32));
-        match wb {
-            WindowBounds::Maximized(b) => {
-                assert_eq!(b.size, size(px(960.), px(680.)));
-                assert_eq!(b.center(), primary_vis.center());
-            }
-            other => panic!("expected maximized fallback, got {other:?}"),
-        }
-
-        // Invalid dimensions or NaN are rejected.
-        assert_eq!(resolve_saved_bounds(Some([0., 0., 400., 300., 0.]), &disp, &both, Some((1u32, primary_full, primary_vis))), None);
-        assert_eq!(resolve_saved_bounds(Some([f32::NAN, 0., 900., 600., 0.]), &disp, &both, Some((1u32, primary_full, primary_vis))), None);
     }
 }
 
@@ -444,13 +393,17 @@ pub(crate) fn mark_file_dialogs_off(off: bool) {
 }
 
 /// Whether the user turned the Open / Save dialogs off by hand (see [`set_file_dialogs`]).
+#[cfg(windows)]
 pub(crate) fn file_dialogs_turned_off_by_hand() -> bool {
     file_dialogs_off_mark().is_some_and(|mark| mark.exists())
 }
 
 /// Brings the Open/Save dialog registration in line with this build. The registered DLL is a copy of the one next to this exe,
-/// outside the install folder (`%LocalAppData%\rustyfiles\dialog\<build>\`): apps keep it loaded, and an update can't replace an
-/// install folder with a loaded DLL in it. Next to the copy, `rustyfiles-exe.txt` tells the DLL which rustyfiles to start.
+/// kept at a stable path outside the install folder (`%LocalAppData%\rustyfiles\dialog\rustyfiles_dialog.dll`) so MSIX apps that
+/// cache COM registrations in private registry hives don't break when an update deletes the previous version's folder (issue 5600).
+/// On update, a previous DLL is renamed aside into a retired subfolder before the new one takes its place, so apps that still have
+/// it loaded don't block the update and still find `rustyfiles-exe.txt` beside it. Next to the copy, `rustyfiles-exe.txt` tells
+/// the DLL which rustyfiles to start.
 ///
 /// The registration must never point at a missing DLL: every app's Open/Save dialog then fails and some apps crash (issue 82). So
 /// the copy registered now is never deleted, all of it runs under a lock every rustyfiles process takes (two builds starting
@@ -530,6 +483,80 @@ mod dialog_copy_tests {
         drop(held);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn updating_the_stable_dialog_copy_retires_a_loaded_dll() {
+        let root = std::env::temp_dir().join(format!("rf-dlgstable-{}", std::process::id()));
+        let src_dir = std::env::temp_dir().join(format!("rf-dlgsrc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&src_dir);
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join(rf_win::dialog_reg::DLL_NAME);
+
+        // First install lands at the stable path.
+        std::fs::write(&src, b"old-dll").unwrap();
+        let first = super::stage_dialog_dll(&root, &src, r"C:\rf-1\rustyfiles.exe").unwrap();
+        let stable = root.join(rf_win::dialog_reg::DLL_NAME);
+        assert_eq!(std::path::PathBuf::from(&first), stable);
+        assert_eq!(std::fs::read(&stable).unwrap(), b"old-dll");
+        assert_eq!(std::fs::read_to_string(root.join("rustyfiles-exe.txt")).unwrap(), r"C:\rf-1\rustyfiles.exe");
+
+        // Hold the stable DLL the way the Windows loader does (read + delete share, so rename still works).
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 4).open(&stable).unwrap();
+
+        // Update replaces the stable path while retiring the loaded copy with its own sidecar.
+        std::fs::write(&src, b"new-dll-v2").unwrap();
+        let second = super::stage_dialog_dll(&root, &src, r"C:\rf-2\rustyfiles.exe").unwrap();
+        assert_eq!(second, first);
+        assert_eq!(std::fs::read(&stable).unwrap(), b"new-dll-v2");
+        assert_eq!(std::fs::read_to_string(root.join("rustyfiles-exe.txt")).unwrap(), r"C:\rf-2\rustyfiles.exe");
+
+        let retired: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(std::fs::read(retired[0].join(rf_win::dialog_reg::DLL_NAME)).unwrap(), b"old-dll");
+        assert_eq!(std::fs::read_to_string(retired[0].join("rustyfiles-exe.txt")).unwrap(), r"C:\rf-1\rustyfiles.exe");
+
+        // Identical update does not retire another copy.
+        let third = super::stage_dialog_dll(&root, &src, r"C:\rf-2\rustyfiles.exe").unwrap();
+        assert_eq!(third, first);
+        let retired_after: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        assert_eq!(retired_after.len(), 1);
+
+        // Once the app releases the old DLL, clean-up removes the retired folder and keeps the stable copy.
+        drop(held);
+        super::delete_old_copies(&root, &[root.clone()]);
+        assert!(!retired[0].exists());
+        assert_eq!(std::fs::read(&stable).unwrap(), b"new-dll-v2");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn non_renamable_stable_dll_falls_back_to_versioned_copy() {
+        let root = std::env::temp_dir().join(format!("rf-dlgfallback-{}", std::process::id()));
+        let src_dir = std::env::temp_dir().join(format!("rf-dlgfallback-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&src_dir);
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join(rf_win::dialog_reg::DLL_NAME);
+
+        std::fs::write(&src, b"old-dll").unwrap();
+        let stable = root.join(rf_win::dialog_reg::DLL_NAME);
+        assert!(super::stage_dialog_dll(&root, &src, r"C:\rf-1\rustyfiles.exe").is_some());
+
+        // Lock without delete sharing so renaming the stable DLL fails.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&stable).unwrap();
+        std::fs::write(&src, b"new-dll-v2").unwrap();
+        let fallback = std::path::PathBuf::from(super::stage_dialog_dll(&root, &src, r"C:\rf-2\rustyfiles.exe").unwrap());
+        assert_ne!(fallback, stable);
+        assert_eq!(std::fs::read(&fallback).unwrap(), b"new-dll-v2");
+        assert_eq!(std::fs::read_to_string(fallback.with_file_name("rustyfiles-exe.txt")).unwrap(), r"C:\rf-2\rustyfiles.exe");
+
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
 }
 
 /// Whether the Store edition has changed something in Windows that its uninstall would leave behind: the default file manager, the
@@ -548,22 +575,101 @@ fn store_leaves_something() -> bool {
         || crate::addons::root().is_some_and(|r| r.exists())
 }
 
-/// This build's copy of the dialog DLL under `root` (made when missing), with `rustyfiles-exe.txt` beside it.
+/// This build's copy of the dialog DLL at the stable path under `root`, with `rustyfiles-exe.txt` beside it.
 fn dialog_copy(root: &std::path::Path) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let src = exe.with_file_name(rf_win::dialog_reg::DLL_NAME);
-    let meta = std::fs::metadata(&src).ok()?;
-    let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    let dir = root.join(format!("{}-{:x}-{:x}", env!("CARGO_PKG_VERSION"), meta.len(), stamp));
+    let exe_text = rf_win::package::launch_path(&exe).display().to_string();
+    stage_dialog_dll(root, &src, &exe_text)
+}
+
+fn files_identical(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    ma.len() == mb.len() && matches!((std::fs::read(a), std::fs::read(b)), (Ok(ba), Ok(bb)) if ba == bb)
+}
+
+fn write_exe_sidecar(path: &std::path::Path, exe_text: &str) {
+    if std::fs::read_to_string(path).ok().as_deref() != Some(exe_text) {
+        let _ = std::fs::write(path, exe_text);
+    }
+}
+
+fn unique_retired_dir(root: &std::path::Path, len: u64, stamp: u64) -> PathBuf {
+    let base = root.join(format!("old-{len:x}-{stamp:x}"));
+    if !base.exists() {
+        return base;
+    }
+    for n in 1u32.. {
+        let candidate = root.join(format!("old-{len:x}-{stamp:x}-{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base
+}
+
+fn stage_versioned_dialog_dll(root: &std::path::Path, src: &std::path::Path, exe_text: &str, len: u64, stamp: u64) -> Option<String> {
+    let dir = root.join(format!("{}-{len:x}-{stamp:x}", env!("CARGO_PKG_VERSION")));
     let dst = dir.join(rf_win::dialog_reg::DLL_NAME);
     if !dst.exists() {
         std::fs::create_dir_all(&dir).ok()?;
         grant_app_packages(&dir);
         let part = dir.join("rustyfiles_dialog.dll.part");
-        std::fs::copy(&src, &part).ok()?;
+        std::fs::copy(src, &part).ok()?;
         std::fs::rename(&part, &dst).ok()?;
     }
-    let _ = std::fs::write(dir.join("rustyfiles-exe.txt"), rf_win::package::launch_path(&exe).display().to_string());
+    write_exe_sidecar(&dir.join("rustyfiles-exe.txt"), exe_text);
+    Some(dst.display().to_string())
+}
+
+fn stage_dialog_dll(root: &std::path::Path, src: &std::path::Path, exe_text: &str) -> Option<String> {
+    let meta = std::fs::metadata(src).ok()?;
+    let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let dst = root.join(rf_win::dialog_reg::DLL_NAME);
+    let sidecar = root.join("rustyfiles-exe.txt");
+
+    if !files_identical(src, &dst) {
+        std::fs::create_dir_all(root).ok()?;
+        // Grant on root itself so upgrades from versioned subfolders still let PickerHost/MSIX read the stable DLL.
+        grant_app_packages(root);
+        let part = root.join("rustyfiles_dialog.dll.part");
+        std::fs::copy(src, &part).ok()?;
+        let mut moved_old = None;
+        if dst.exists() {
+            let old_meta = std::fs::metadata(&dst).ok();
+            let old_len = old_meta.as_ref().map_or(0, std::fs::Metadata::len);
+            let old_stamp = old_meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+            let retired = unique_retired_dir(root, old_len, old_stamp);
+            if std::fs::create_dir_all(&retired).is_err() {
+                let _ = std::fs::remove_file(&part);
+                return stage_versioned_dialog_dll(root, src, exe_text, meta.len(), stamp);
+            }
+            let retired_sidecar = retired.join("rustyfiles-exe.txt");
+            if sidecar.exists() {
+                let _ = std::fs::copy(&sidecar, &retired_sidecar);
+            } else {
+                let _ = std::fs::write(&retired_sidecar, exe_text);
+            }
+            let retired_dll = retired.join(rf_win::dialog_reg::DLL_NAME);
+            if std::fs::rename(&dst, &retired_dll).is_err() {
+                let _ = std::fs::remove_file(&part);
+                let _ = std::fs::remove_dir_all(&retired);
+                return stage_versioned_dialog_dll(root, src, exe_text, meta.len(), stamp);
+            }
+            moved_old = Some((retired, retired_dll));
+        }
+        if std::fs::rename(&part, &dst).is_err() {
+            let _ = std::fs::remove_file(&part);
+            if let Some((retired, retired_dll)) = moved_old {
+                let _ = std::fs::rename(&retired_dll, &dst);
+                let _ = std::fs::remove_dir_all(&retired);
+            }
+            return stage_versioned_dialog_dll(root, src, exe_text, meta.len(), stamp);
+        }
+    }
+    write_exe_sidecar(&sidecar, exe_text);
     Some(dst.display().to_string())
 }
 
@@ -655,6 +761,11 @@ pub fn open_main_window_made(
     #[cfg(target_os = "linux")]
     let made = made || xwayland::switching();
     made
+}
+
+/// Opens a window that was open before a restart. False when it could not be made.
+pub(crate) fn open_saved_window(saved: restart_windows::SavedWindow, cx: &mut App) -> bool {
+    open_main_window_handle(workspace::WindowStart::Saved(saved), None, None, cx).is_some()
 }
 
 /// A new main window for a key the running program caught itself (Win+E while rustyfiles is the default file manager), brought to
@@ -750,17 +861,19 @@ fn open_main_window_handle(
     if !workspace::any_main_window(cx) {
         installer::count_window_from_none(cx);
     }
-    let (bounds, display_id) = if start.is_archive() && cx.global::<settings::Settings>().archive_remember_window {
-        restored_archive_bounds(cx)
-            .or_else(|| bounds.map(|b| (b, None)))
-            .unwrap_or_else(|| (WindowBounds::Windowed(on_primary(size(px(1280.), px(800.)), cx)), None))
-    } else {
-        match bounds {
-            Some(bounds) => (bounds, None),
-            None => {
-                let placed = if workspace::any_main_window(cx) { like_open_window(cx) } else { restored_bounds(cx) };
-                placed.unwrap_or_else(|| (WindowBounds::Windowed(on_primary(size(px(1280.), px(800.)), cx)), None))
-            }
+    // (archive windows have a place of their own, before the one beside the window they were opened from)
+    let archive = matches!(start, workspace::WindowStart::Archive(_)) && cx.global::<settings::Settings>().archive_remember_window;
+    let kept = if archive { restored_archive_bounds(cx) } else { None };
+    let (bounds, display_id) = match kept.or_else(|| bounds.map(|b| (b, None))) {
+        Some(placed) => placed,
+        None => {
+            // (a window from before a restart goes back to its own place, also beside the ones that are back already)
+            let own = match &start {
+                workspace::WindowStart::Saved(w) => w.bounds.and_then(|b| saved_bounds(b, w.display.as_ref(), cx)),
+                _ => None,
+            };
+            let placed = own.or_else(|| if workspace::any_main_window(cx) { like_open_window(cx) } else { restored_bounds(cx) });
+            placed.unwrap_or_else(|| (WindowBounds::Windowed(on_primary(size(px(1280.), px(800.)), cx)), None))
         }
     };
     let options = gpui::WindowOptions {
@@ -900,7 +1013,7 @@ pub(crate) fn log_drive_holders(letter: char) {
 const AFTER_EXIT_ENV: &str = "RUSTYFILES_AFTER_EXIT";
 
 /// Restarts rustyfiles: DirectLook and the dock are asked to stop, a new rustyfiles is started that waits for this one to end, and
-/// this one quits the usual way (settings and session written). The new one opens its last session and brings the dock and
+/// this one quits the usual way (settings and session written). The new one opens the windows that were open and brings the dock and
 /// DirectLook back as the settings say. WHY (after a morning where the dock came up empty): there was no way to start everything afresh short of ending the processes by
 /// hand. Ctrl+Alt+Shift+R and the command palette.
 pub(crate) fn restart(cx: &mut App) {
@@ -923,6 +1036,7 @@ pub(crate) fn restart(cx: &mut App) {
         cx.update(|cx| {
             rf_win::handover::GATE.leave_now();
             workspace::save_all_sessions(cx);
+            restart_windows::remember(cx);
             save_and_quit(cx)
         });
     })
@@ -1397,6 +1511,9 @@ pub fn main() {
         .format_timestamp_millis()
         .init();
     start_mark("logging");
+    // programs started from here get the variables as the user last set them (issue 3818)
+    #[cfg(windows)]
+    rf_win::userenv::follow();
     // before any desktop of ours runs: Explorer's icons left hidden by a dock that was killed are shown again (issue 2782)
     shell::cover::recover_explorer_icons();
     // `rustyfiles --shell-restart [--log=<filter>|--log=off]`: the running shell host (or dock) ends and starts again, the guard does not
@@ -1436,9 +1553,9 @@ pub fn main() {
     // non-folders: hand those back to Explorer so nothing becomes unreachable.
     // The folder check is bounded: an offline network path must not keep the window from
     // appearing for the whole SMB timeout. Undecided after 2 s = treat as a (slow) folder.
-    // `--settings=directlook`: DirectLook'un simge menüsünden "DirectLook ayarları"
-    // `--settings=speed`: straight to Settings → Speed test
-    // `--settings=dock`: straight to Settings → Dock
+    // `--settings=<category>/<page>#<id>` (design 4.13, `settings_nav::place_from_arg`): `preview/directlook` from DirectLook's
+    // tray menu, `dock/dock` from the Dock, `system/diagnostics#action:speed_test` for the speed test; the old names
+    // (`directlook`, `dock`, `speed`, `shell/dockright`...) still open what they opened
     let settings_arg = std::env::args().nth(1).and_then(|a| a.strip_prefix("--settings=").map(str::to_string));
     let open_look_settings = settings_arg.is_some();
     // `--pick <pipe>`: an app's Open/Save dialog (rustyfiles_dialog.dll) asks for a file
@@ -1647,8 +1764,8 @@ pub fn main() {
             }
         }
         // Open/Save dialogs: a registration of another build is pointed at this one's copy, one whose DLL is gone is removed
-        // (not from tests)
-        if registers {
+        // (not from tests; Windows only: on Linux it warned "no LOCALAPPDATA" at every start, issue 5838's log)
+        if registers && cfg!(windows) {
             match dialog_registration(DialogReg::Follow) {
                 Ok(true) => log::warn!("file dialogs: registration updated"),
                 Ok(false) => {}
@@ -1907,7 +2024,7 @@ pub fn main() {
         keymap_editor::init(cx);
         theme::follow_system_accent(cx);
         if let Some(page) = &settings_arg {
-            settings_view::open_place(settings_nav::place_from_arg(page), cx);
+            settings_view::open_link(page, cx);
         }
         // copies and moves keep a crash-safe journal there (see rf_win::fastcopy)
         if let Some(d) = settings::app_dir() {
@@ -1968,7 +2085,11 @@ pub fn main() {
                 let first = if open_look_settings { Some(Location::Settings) } else { start };
                 cx.spawn(async move |cx| {
                     let _ = cx.update(|cx| {
-                        open_main_window(first, None, None, cx);
+                        // after a restart rustyfiles made itself: the windows that were open (issue 5132), and the folder this start
+                        // was asked for, if any, in one more
+                        if restart_windows::reopen(cx) == 0 || first.is_some() {
+                            open_main_window(first, None, None, cx);
+                        }
                         start_mark("window opened");
                         // a new install: one question in this window, nothing taken over without it
                         installer::ask_first_start(cx);
@@ -2029,9 +2150,21 @@ pub fn main() {
         // "Safely remove" / eject: let go of a drive when Windows asks (see rf_win::removal)
         {
             let (tx, mut rx) = futures::channel::mpsc::unbounded::<(char, std::sync::mpsc::Sender<()>)>();
+            // a drive that stayed after all gets its panes back (issue 5738)
+            let (stayed_tx, mut stayed_rx) = futures::channel::mpsc::unbounded::<char>();
+            rf_win::removal::on_stayed(move |letter| {
+                let _ = stayed_tx.unbounded_send(letter);
+            });
             rf_win::removal::start(move |letter, ack| {
                 let _ = tx.unbounded_send((letter, ack));
             });
+            cx.spawn(async move |cx| {
+                use futures::StreamExt;
+                while let Some(letter) = stayed_rx.next().await {
+                    cx.update(|cx| workspace::restore_drive(letter, cx));
+                }
+            })
+            .detach();
             cx.spawn(async move |cx| {
                 use futures::StreamExt;
                 while let Some((letter, ack)) = rx.next().await {

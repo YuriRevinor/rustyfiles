@@ -22,6 +22,7 @@ pub const PROGRAM_KEYS: &[&str] = &[
     "terminal_path",
     "terminal_arguments",
     "text_editor_path",
+    "docx_template",
     "quicklook_path",
     "open_rules",
     "toolbar_commands",
@@ -59,6 +60,9 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "window",
     "archive_window",
     "archive_window_display",
+    // (Settings' own memory: what was changed on this PC and where Settings stood, design 6.8)
+    "settings_recent",
+    "settings_page",
 ];
 
 /// The keys of [`PROGRAM_KEYS`] whose value in `imported` is another than in `current` (missing counts as empty).
@@ -176,6 +180,8 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 s.hd_downloads = old.hd_downloads.clone();
                 s.recent_cleared_ms = old.recent_cleared_ms;
                 s.recent_removed = old.recent_removed.clone();
+                s.settings_recent = old.settings_recent.clone();
+                s.settings_page = old.settings_page.clone();
 s.recent_hidden = old.recent_hidden.clone();
                 if !take_programs {
                     s.git_path = old.git_path.clone();
@@ -185,6 +191,7 @@ s.recent_hidden = old.recent_hidden.clone();
                     s.terminal_profile = old.terminal_profile.clone();
                     s.terminal_arguments = old.terminal_arguments.clone();
                     s.text_editor_path = old.text_editor_path.clone();
+                    s.docx_template = old.docx_template.clone();
                     s.quicklook_path = old.quicklook_path.clone();
                     s.open_rules = old.open_rules.clone();
                     s.toolbar_commands = old.toolbar_commands.clone();

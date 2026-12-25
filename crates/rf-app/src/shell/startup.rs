@@ -19,9 +19,11 @@ use rf_win::startup::{self, FileSessionMarker, RegistryRunOnce, ShellLauncher, S
 /// The log of the last run, in the app's data folder.
 pub const LOG_FILE: &str = "shell-startup.log";
 
-/// Starts the run on a thread of its own. Call only in a host the guard started as the shell (`shellhost::ready::VAR` is set).
-pub fn run_once_per_sign_in() {
-    let spawned = std::thread::Builder::new().name("start-up programs".into()).spawn(|| {
+/// Starts the run on a thread of its own. Call only in a host the guard started as the Windows shell (`shellhost::ready::VAR` is set).
+/// `ready` is sent on when the host's windows exist: ordinary programs wait for that and for the settle time, so that a program
+/// that starts in the tray finds the shell there (the plan's `WaitShellReady`, issue 2952).
+pub fn run_once_per_sign_in(ready: Option<std::sync::mpsc::Receiver<()>>) {
+    let spawned = std::thread::Builder::new().name("start-up programs".into()).spawn(move || {
         let token = match ShellModeToken::detect() {
             Ok(t) => t,
             Err(why) => {
@@ -33,8 +35,17 @@ pub fn run_once_per_sign_in() {
             log::warn!("shell: the start-up programs were not started: no data folder to remember this sign-in in");
             return;
         };
+        // The memory of the sign-in lives with the settings, not in the install folder: installing over rustyfiles with its Setup
+        // empties %LOCALAPPDATA%\rustyfiles, and the next host started every start-up program again (the user, 2026-12-25, after a
+        // local package). A memory left there by an older version is carried over once.
+        let keep = crate::settings::app_dir().unwrap_or_else(|| dir.clone());
+        let file = FileSessionMarker::FILE_NAME;
+        if !keep.join(file).exists() && dir.join(file).exists() {
+            let _ = std::fs::create_dir_all(&keep);
+            let _ = std::fs::copy(dir.join(file), keep.join(file));
+        }
         // (without a memory of the sign-in a host the guard restarts would start everything a second time: better none)
-        let Some(mut marker) = FileSessionMarker::for_this_sign_in(&dir) else {
+        let Some(mut marker) = FileSessionMarker::for_this_sign_in(&keep) else {
             log::warn!("shell: the start-up programs were not started: this sign-in could not be told apart from the next one");
             return;
         };
@@ -42,8 +53,8 @@ pub fn run_once_per_sign_in() {
         let plan = startup::plan::shell_plan(&entries, startup::session_options(), rf_win::desktop::wallhost::is_running());
         let mut launcher = ShellLauncher::new(&token);
         let mut store = RegistryRunOnce::new(&token);
-        // (called after the host's windows exist: the shell counts as ready at once)
-        let mut pacer = ThreadPacer::new(None, None);
+        // (the host sends on `ready` once its windows exist; until then, and for the limit, the shell counts as not ready)
+        let mut pacer = ThreadPacer::new(ready, None);
         match startup::run_session(&entries, &plan, &mut launcher, &mut store, &mut pacer, &mut marker) {
             None => log::info!("shell: the start-up programs ran already in this sign-in"),
             Some(report) => {
